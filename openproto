@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# ============================================================
+#  openproto - Menu de gerenciamento do openproto-server
+#  Funções equivalentes às do menu do DTProto, SEM token/licença:
+#    1 Serviço | 2 Portas | 3 Autenticação | 4 Usuários
+#    5 SlowDNS (iodine) | 6 Logs | 7 Atualizar/reiniciar | 0 Sair
+# ============================================================
+set -uo pipefail
+
+SERVICE_NAME="openproto.service"
+CONFIG_DIR="/etc/openproto"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+CRED_FILE="${CONFIG_DIR}/credentials.json"
+STATS_FILE="${CONFIG_DIR}/stats.json"
+DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
+BINARY_PATH="/usr/local/bin/openproto-server"
+DNS_SERVICE="openproto-dns.service"
+VERSION_FILE="${CONFIG_DIR}/VERSION"
+
+declare -A COLORS=(
+  [INFO]=$'\033[1;36m' [WARN]=$'\033[1;33m' [ERROR]=$'\033[1;31m'
+  [SUCCESS]=$'\033[1;32m' [TITLE]=$'\033[1;34m' [PROMPT]=$'\033[1;33m' [RESET]=$'\033[0m'
+)
+print_message() {
+  local type="$1"; shift; local prefix="[INFO]"
+  case "$type" in
+    SUCCESS) prefix="[OK]";; WARN) prefix="[AVISO]";; ERROR) prefix="[ERRO]";; PROMPT) prefix="[>]";; esac
+  echo -e "${COLORS[$type]}${prefix} $*${COLORS[RESET]}" >&2
+}
+trim_input() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+read_input() {
+  local prompt_text="$1" default_value="${2:-}" value=""
+  if [[ -n "$default_value" ]]; then
+    read -rp "$(echo -e "${COLORS[PROMPT]}[>] ${prompt_text}${COLORS[RESET]}") [$default_value]: " value || true
+    echo "${value:-$default_value}"
+  else
+    read -rp "$(echo -e "${COLORS[PROMPT]}[>] ${prompt_text}${COLORS[RESET]}"): " value || true
+    echo "$value"
+  fi
+}
+get_config_value() { jq -r "${1} // empty" "${CONFIG_FILE}" 2>/dev/null || echo ""; }
+update_config() { # update_config [jq args...] 'filtro'
+  local tmp; tmp=$(mktemp)
+  if jq "$@" "${CONFIG_FILE}" > "$tmp" 2>/dev/null; then mv "$tmp" "${CONFIG_FILE}"; return 0; fi
+  rm -f "$tmp"; print_message "ERROR" "Falha ao atualizar ${CONFIG_FILE}."; return 1
+}
+restart_service() { systemctl restart "${SERVICE_NAME}" 2>/dev/null; }
+draw_header() {
+  clear 2>/dev/null || true
+  echo -e "${COLORS[TITLE]}╔══════════════════════════════════════════════════════╗${COLORS[RESET]}"
+  printf "${COLORS[TITLE]}║${COLORS[RESET]} %-52s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$1"
+  [[ -n "${2:-}" ]] && printf "${COLORS[TITLE]}║${COLORS[RESET]} %-52s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$2"
+  echo -e "${COLORS[TITLE]}╚══════════════════════════════════════════════════════╝${COLORS[RESET]}"
+  echo ""
+}
+draw_box_line() { printf "  %s\n" "$1"; }
+draw_menu_option() { printf "  ${COLORS[PROMPT]}%s${COLORS[RESET]}  %s\n" "$1" "$2"; }
+wait_for_enter() { read -rp "$(echo -e "${COLORS[PROMPT]}Pressione ENTER para voltar...${COLORS[RESET]}")" _ || true; }
+valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+
+get_service_status() {
+  if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then echo -e "${COLORS[SUCCESS]}Online${COLORS[RESET]}";
+  else echo -e "${COLORS[ERROR]}Offline${COLORS[RESET]}"; fi
+}
+get_online_users() { jq -r '.online // 0' "${STATS_FILE}" 2>/dev/null || echo 0; }
+get_installed_version() { cat "${VERSION_FILE}" 2>/dev/null || echo "openproto 1.0.0"; }
+get_auth_description() {
+  if [[ "$(get_config_value '.server.auth.system')" == "true" ]]; then echo "PAM / Sistema (usuários Linux)";
+  elif [[ -n "$(get_config_value '.server.auth.file')" ]]; then echo "Arquivo: $(get_config_value '.server.auth.file')";
+  elif [[ -n "$(get_config_value '.server.auth.url')" ]]; then echo "URL externa: $(get_config_value '.server.auth.url')";
+  else echo "Desativada"; fi
+}
+get_dns_enabled() { jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null || echo false; }
+get_dns_summary() {
+  if [[ "$(get_dns_enabled)" == "true" ]]; then
+    echo -e "${COLORS[SUCCESS]}Ativo${COLORS[RESET]} ($(get_config_value '.dns.domain'))"
+  else echo -e "${COLORS[WARN]}Desativado${COLORS[RESET]}"; fi
+}
+write_pam_service() {
+  cat > /etc/pam.d/openproto-server <<'EOF'
+auth required pam_unix.so nodelay
+account required pam_unix.so
+EOF
+  chmod 0644 /etc/pam.d/openproto-server
+}
+ensure_dns_iptables() {
+  [[ -f "${DNS_IPTABLES_SCRIPT}" ]] && return 0
+  print_message "WARN" "Script dns-iptables.sh não encontrado; reinstale com install-openproto.sh."
+}
+
+# ------------------------------------------------------------------- telas
+display_main_menu() {
+  draw_header "DTUNNEL OPENPROTO SERVER • $(get_installed_version)"
+  draw_box_line "Status:      $(get_service_status)"
+  draw_box_line "Conectados:  ${COLORS[SUCCESS]}$(get_online_users)${COLORS[RESET]}"
+  draw_box_line "Portas:      $(jq -c '.proxy.listen' "${CONFIG_FILE}" 2>/dev/null || echo 'Nenhuma')"
+  draw_box_line "Auth:        $(get_auth_description)"
+  draw_box_line "SlowDNS:     $(get_dns_summary)"
+  draw_box_line "Modo:        ${COLORS[INFO]}ABERTO (sem token/licença)${COLORS[RESET]}"
+  echo ""
+  draw_menu_option "01" "GERENCIAR SERVIÇO"
+  draw_menu_option "02" "GERENCIAR PORTAS"
+  draw_menu_option "03" "AUTENTICAÇÃO DE USUÁRIOS"
+  draw_menu_option "04" "USUÁRIOS (criar/listar/remover)"
+  draw_menu_option "05" "LOGS"
+  draw_menu_option "06" "ATUALIZAR SERVIDOR"
+  draw_menu_option "07" "DESINSTALAR"
+  draw_menu_option "08" "ARQUIVO DE STATS"
+  draw_menu_option "09" "GERENCIAR SLOWDNS"
+  draw_menu_option "00" "SAIR"
+  echo ""
+}
+
+menu_service_control() {
+  while true; do
+    draw_header "CONTROLAR SERVIÇO" "openproto.service"
+    draw_box_line "Status atual: $(get_service_status)"
+    echo ""
+    draw_menu_option "01" "INICIAR"; draw_menu_option "02" "PARAR"
+    draw_menu_option "03" "REINICIAR"; draw_menu_option "04" "STATUS (systemctl)"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1) systemctl start "${SERVICE_NAME}" && print_message "SUCCESS" "Serviço iniciado." || print_message "ERROR" "Falha ao iniciar.";;
+      2) systemctl stop "${SERVICE_NAME}" && print_message "SUCCESS" "Serviço parado.";;
+      3) restart_service && print_message "SUCCESS" "Serviço reiniciado." || print_message "ERROR" "Falha ao reiniciar.";;
+      4) systemctl status "${SERVICE_NAME}" --no-pager || true; wait_for_enter; continue;;
+      0) break;; *) print_message "ERROR" "Opção inválida.";;
+    esac
+    sleep 1
+  done
+}
+
+menu_ports() {
+  while true; do
+    draw_header "GERENCIAMENTO DE PORTAS"
+    draw_box_line "Portas: $(jq -c '.proxy.listen' "${CONFIG_FILE}" 2>/dev/null || echo 'Nenhuma')"
+    echo ""
+    draw_menu_option "01" "ABRIR PORTA"
+    draw_menu_option "02" "FECHAR PORTA"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1) add_port_flow || true;;
+      2) remove_port_flow || true;;
+      0) break;; *) print_message "ERROR" "Opção inválida."; sleep 1;;
+    esac
+  done
+}
+
+add_port_flow() {
+  echo ""
+  print_message "INFO" "Configuração de Porta do Servidor"
+  echo ""
+  local port ssl_choice is_ssl=true custom_msg custom_ssh_port ssh_choice
+  while true; do
+    port=$(trim_input "$(read_input "Número da porta (1-65535)")")
+    valid_port "$port" && { port=$((10#$port)); break; }
+    print_message "ERROR" "Porta inválida. Digite um número entre 1 e 65535."
+  done
+  ssl_choice=$(trim_input "$(read_input "Ativar SSL? (s/n)" "s")")
+  [[ "${ssl_choice,,}" =~ ^(s|sim)$ ]] || is_ssl=false
+  custom_msg=$(trim_input "$(read_input "Mensagem HTTP (vazio = padrão)")")
+  custom_ssh_port=$(trim_input "$(read_input "Porta SSH destino (vazio = 22)")")
+  [[ -n "$custom_ssh_port" ]] && valid_port "$custom_ssh_port" || custom_ssh_port=22
+  if [[ -n "$custom_msg" ]]; then
+    update_config --arg m "$custom_msg" '.proxy.response = $m' || true
+  fi
+  update_config --argjson p "$port" --argjson s "$is_ssl" --argjson ssh "$((10#$custom_ssh_port))" \
+    '.server.ssh_port = $ssh | .proxy.listen = ((.proxy.listen // []) | map(select(.port != $p))) + [{host:"0.0.0.0", port:$p, ssl:$s}]' \
+    && { restart_service || true; print_message "SUCCESS" "Porta ${port} (ssl=${is_ssl}) aberta e serviço reiniciado."; }
+}
+
+remove_port_flow() {
+  echo ""
+  local i=0 entries idx port
+  entries=$(jq -r '.proxy.listen | to_entries[] | "\(.key) \(.value.host):\(.value.port) ssl=\(.value.ssl)"' "${CONFIG_FILE}" 2>/dev/null || true)
+  [[ -n "$entries" ]] || { print_message "WARN" "Nenhuma porta configurada."; wait_for_enter; return; }
+  echo "Portas atuais:"; echo "$entries" | sed 's/^/  /'
+  idx=$(trim_input "$(read_input "Índice da porta a fechar")")
+  port=$(echo "$entries" | awk -v i="$idx" '$1==i {print $2}' | grep -oE '[0-9]+$' || true)
+  [[ "$port" =~ ^[0-9]+$ ]] || { print_message "ERROR" "Índice inválido."; wait_for_enter; return; }
+  update_config --argjson p "$port" '.proxy.listen = (.proxy.listen | map(select(.port != $p)))' \
+    && { restart_service || true; print_message "SUCCESS" "Porta ${port} fechada."; }
+  wait_for_enter
+}
+
+menu_stats() {
+  while true; do
+    draw_header "ARQUIVO DE STATS"
+    draw_box_line "Arquivo: $(get_config_value '.server.stats_file')"
+    draw_box_line "Usuários online: ${COLORS[SUCCESS]}$(get_online_users)${COLORS[RESET]}"
+    echo ""
+    draw_menu_option "01" "ALTERAR CAMINHO"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1)
+        local p; p=$(trim_input "$(read_input "Novo caminho do stats.json" "$(get_config_value '.server.stats_file')")")
+        [[ -n "$p" ]] && update_config --arg p "$p" '.server.stats_file = $p' \
+          && { restart_service || true; print_message "SUCCESS" "Stats movido para ${p}."; }
+        ;;
+      0) break;; *) print_message "ERROR" "Opção inválida."; sleep 1;;
+    esac
+  done
+}
+
+uninstall_server() {
+  draw_header "DESINSTALAR"
+  print_message "WARN" "Isso remove o openproto, o serviço e /etc/openproto."
+  local confirm; confirm=$(trim_input "$(read_input "Confirmar desinstalação? (s/n)")")
+  [[ "${confirm,,}" =~ ^(s|sim)$ ]] || return 0
+  systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+  systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+  systemctl stop "${DNS_SERVICE}" 2>/dev/null || true
+  systemctl disable "${DNS_SERVICE}" 2>/dev/null || true
+  [[ -x "${DNS_IPTABLES_SCRIPT}" ]] && "${DNS_IPTABLES_SCRIPT}" clear 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}" "/etc/systemd/system/${DNS_SERVICE}"
+  rm -f /etc/pam.d/openproto-server
+  systemctl daemon-reload 2>/dev/null || true
+  rm -f /usr/local/bin/openproto-server /usr/local/bin/openproto
+  rm -rf "${CONFIG_DIR}"
+  print_message "SUCCESS" "OpenProto desinstalado com sucesso!"
+  exit 0
+}
+
+menu_auth() {
+  while true; do
+    draw_header "AUTENTICAÇÃO DE USUÁRIOS"
+    draw_box_line "Modo Atual: ${COLORS[INFO]}$(get_auth_description)${COLORS[RESET]}"
+    echo ""
+    draw_menu_option "01" "PAM / SISTEMA (usuários Linux da VPS)"
+    draw_menu_option "02" "ARQUIVO (JSON)"
+    draw_menu_option "03" "URL EXTERNA"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1)
+        update_config '.server.auth = {"system": true}' && { write_pam_service; restart_service || true;
+          print_message "SUCCESS" "Autenticação PAM configurada!"; }
+        ;;
+      2)
+        local f; f=$(trim_input "$(read_input "Arquivo JSON" "${CRED_FILE}")")
+        mkdir -p "$(dirname "$f")"; [[ -f "$f" ]] || echo '{}' > "$f"
+        update_config --arg file "$f" '.server.auth = {"file": $file}' && { restart_service || true;
+          print_message "SUCCESS" "Auth por arquivo configurada. Edite usuários na opção 04."; }
+        ;;
+      3)
+        local url; url=$(trim_input "$(read_input "URL HTTP/HTTPS (ex.: https://auth.../validate)")")
+        if [[ "$url" =~ ^https?://[^[:space:]]+$ ]]; then
+          update_config --arg url "$url" '.server.auth = {"url": $url}' && { restart_service || true;
+            print_message "SUCCESS" "Auth por URL configurada (POST JSON username/password)."; }
+        else print_message "ERROR" "URL inválida."; fi
+        ;;
+      0) break;; *) print_message "ERROR" "Opção inválida.";;
+    esac
+    sleep 1
+  done
+}
+
+menu_users() {
+  while true; do
+    draw_header "USUÁRIOS"
+    draw_box_line "Auth atual: $(get_auth_description)"
+    echo ""
+    draw_menu_option "01" "CRIAR USUÁRIO LINUX (para o modo PAM)"
+    draw_menu_option "02" "LISTAR USUÁRIOS DO SISTEMA (UID >= 1000)"
+    draw_menu_option "03" "EDITAR CREDENCIAIS JSON (modo arquivo)"
+    draw_menu_option "04" "REMOVER USUÁRIO LINUX"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1)
+        local u; u=$(trim_input "$(read_input "Nome do usuário Linux")")
+        [[ "$u" =~ ^[a-z_][a-z0-9_-]*$ ]] || { print_message "ERROR" "Usuário inválido."; continue; }
+        id "$u" >/dev/null 2>&1 || useradd -m -s /usr/sbin/nologin "$u"
+        passwd "$u" && print_message "SUCCESS" "Usuário '$u' pronto para o proxy (modo PAM)."
+        ;;
+      2) awk -F: '$3>=1000 && $1!="nobody" {print "  - "$1" (uid "$3")"}' /etc/passwd; wait_for_enter;;
+      3)
+        [[ -f "$CRED_FILE" ]] || echo '{}' > "$CRED_FILE"
+        print_message "INFO" "Editando $CRED_FILE (formato: {\"usuario\":\"senha\"})"
+        "${EDITOR:-vi}" "$CRED_FILE" && print_message "SUCCESS" "Credenciais salvas."
+        ;;
+      4)
+        local u; u=$(trim_input "$(read_input "Usuário a remover")")
+        [[ -n "$u" ]] && { read -rp "Confirma remover '$u'? [s/N]: " c || true;
+          [[ "$c" == [sS] ]] && { userdel -r "$u" 2>/dev/null || userdel "$u"; print_message "SUCCESS" "Removido."; }; }
+        ;;
+      0) break;; *) print_message "ERROR" "Opção inválida.";;
+    esac
+    sleep 1
+  done
+}
+
+menu_slowdns() {
+  while true; do
+    draw_header "GERENCIAR SLOWDNS"
+    draw_box_line "Status:  $(get_dns_summary)"
+    draw_box_line "Domínio: $(get_config_value '.dns.domain')"
+    draw_box_line "Porta:   $(get_config_value '.dns.listen')"
+    echo ""
+    draw_menu_option "01" "ATIVAR / CONFIGURAR SLOWDNS"
+    draw_menu_option "02" "VER GUIA DNS E STATUS"
+    draw_menu_option "03" "REGENERAR SENHA DO SLOWDNS"
+    draw_menu_option "04" "DESATIVAR SLOWDNS"
+    draw_menu_option "00" "VOLTAR"; echo ""
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1)
+        command -v iodined >/dev/null 2>&1 || { print_message "INFO" "Instalando iodine...";
+          apt-get update -qq && apt-get install -y -qq iodine >/dev/null 2>&1 || true; }
+        local domain port pw
+        domain=$(trim_input "$(read_input "Subdomínio delegado (ex.: tunel.seudominio.com)")")
+        [[ -n "$domain" ]] || { print_message "ERROR" "Domínio vazio."; continue; }
+        port=$(trim_input "$(read_input "Porta UDP interna" "5300")")
+        pw=$(trim_input "$(read_input "Senha do iodine (cliente usa a mesma)")")
+        [[ -n "$pw" ]] || pw="openproto"
+        update_config --arg d "$domain" --arg p ":$port" --arg pw "$pw" \
+          '.dns = {enabled:true, domain:$d, listen:$p, password:$pw, nat_redirect:true}' \
+          && { ensure_dns_iptables; "${DNS_IPTABLES_SCRIPT}" sync 2>/dev/null || true;
+               systemctl restart "${DNS_SERVICE}" 2>/dev/null || print_message "WARN" "Serviço DNS não subiu; rode: journalctl -u ${DNS_SERVICE} -e";
+               print_message "SUCCESS" "SlowDNS (iodine) configurado para ${domain}."; }
+        ;;
+      2)
+        draw_header "GUIA SLOWDNS"
+        draw_box_line "Domínio delegado : $(get_config_value '.dns.domain')"
+        draw_box_line "Porta interna    : $(get_config_value '.dns.listen')"
+        draw_box_line "Senha (iodine)   : $(get_config_value '.dns.password')"
+        echo ""
+        echo "  1) No seu DNS, crie um registro NS delegando o subdomínio"
+        echo "     para o nameserver da sua VPS (ex.: ns1.seudominio.com -> IP da VPS)."
+        echo "  2) Libere UDP/53 no firewall/provedor."
+        echo "  3) No cliente, conecte com esse domínio + a senha acima."
+        echo ""
+        systemctl status "${DNS_SERVICE}" --no-pager 2>&1 | head -n 15 || true
+        wait_for_enter
+        ;;
+      3)
+        local pw; pw=$(trim_input "$(read_input "Nova senha do iodine")")
+        [[ -n "$pw" ]] || { print_message "ERROR" "Senha vazia."; continue; }
+        update_config --arg pw "$pw" '.dns.password = $pw' \
+          && { systemctl restart "${DNS_SERVICE}" 2>/dev/null || true;
+               print_message "SUCCESS" "Senha do SlowDNS atualizada. Clientes precisam da nova."; }
+        ;;
+      4)
+        update_config '.dns.enabled = false' && { "${DNS_IPTABLES_SCRIPT}" clear 2>/dev/null || true;
+          systemctl stop "${DNS_SERVICE}" 2>/dev/null || true; print_message "SUCCESS" "SlowDNS desativado."; }
+        ;;
+      0) break;; *) print_message "ERROR" "Opção inválida.";;
+    esac
+    sleep 1
+  done
+}
+
+view_logs() {
+  draw_header "LOGS" "Ctrl+C para voltar"
+  trap 'trap - INT; return 0' INT
+  journalctl -u "${SERVICE_NAME}" -f -n 50 --no-pager 2>/dev/null || true
+  trap - INT
+}
+
+update_server() {
+  draw_header "ATUALIZAR / REINICIAR"
+  print_message "INFO" "Este servidor é aberto: não há download de binário com licença."
+  print_message "INFO" "Reiniciando o serviço com a configuração atual..."
+  restart_service && print_message "SUCCESS" "Serviço reiniciado. Para atualizar o código, rode novamente o install-openproto.sh."
+  wait_for_enter
+}
+
+main() {
+  [[ "${EUID}" -eq 0 ]] || { print_message "ERROR" "Execute como root (sudo openproto)."; exit 1; }
+  [[ -f "${CONFIG_FILE}" ]] || { print_message "ERROR" "Config não encontrada em ${CONFIG_FILE}. Rode o instalador primeiro."; exit 1; }
+  while true; do
+    display_main_menu
+    local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
+    case "$choice" in
+      1) menu_service_control;;
+      2) menu_ports;;
+      3) menu_auth;;
+      4) menu_users;;
+      5) view_logs;;
+      6) update_server;;
+      7) uninstall_server;;
+      8) menu_stats;;
+      9) menu_slowdns;;
+      0|q|Q) clear; echo "Até logo!"; break;;
+      *) print_message "ERROR" "Opção inválida."; sleep 1;;
+    esac
+  done
+}
+main "$@"
