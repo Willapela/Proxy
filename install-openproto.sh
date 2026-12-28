@@ -33,15 +33,28 @@ ensure_dependencies() {
   print_message "INFO" "Instalando dependências do sistema e PAM..."
   export DEBIAN_FRONTEND=noninteractive
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq
-    apt-get install -y -qq curl jq iptables python3 libpam0g libpam-modules openssl iodine >/dev/null
+    # Sem esconder a saída: se o apt falhar, o erro real aparece no terminal.
+    apt-get update || { print_message "ERROR" "apt-get update falhou. Confira a conexão/DNS da VPS."; exit 1; }
+    if ! apt-get install -y curl jq iptables python3 libpam0g libpam-modules openssl iodine; then
+      print_message "WARN" "Falha na instalação completa; tentando só o essencial (curl jq python3 libpam)..."
+      apt-get install -y curl jq python3 libpam0g libpam-modules || \
+        { print_message "ERROR" "Não foi possível instalar as dependências. Veja o erro do apt acima."; exit 1; }
+    fi
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q curl jq iptables python3 pam openssl iodine >/dev/null
+    dnf install -y -q curl jq iptables pam openssl iodine >/dev/null
   else
     print_message "ERROR" "Distribuição não suportada (use Debian/Ubuntu)."; exit 1
   fi
+  ldconfig 2>/dev/null || true
   command -v jq >/dev/null && command -v python3 >/dev/null || { print_message "ERROR" "jq/python3 indisponíveis."; exit 1; }
-  ldconfig -p 2>/dev/null | grep -q 'libpam\.so\.0' || { print_message "ERROR" "libpam.so.0 não disponível."; exit 1; }
+  if ! ldconfig -p 2>/dev/null | grep -q 'libpam\.so\.0'; then
+    print_message "WARN" "libpam.so.0 não apareceu no cache; tentando localizar o arquivo..."
+    if find /lib /usr/lib -name 'libpam.so.0*' 2>/dev/null | grep -q .; then
+      ldconfig 2>/dev/null || true
+    fi
+    ldconfig -p 2>/dev/null | grep -q 'libpam\.so\.0' || \
+      { print_message "ERROR" "libpam.so.0 não disponível. Rode manualmente: apt-get install -y libpam0g libpam-modules"; exit 1; }
+  fi
   print_message "SUCCESS" "Dependências instaladas."
 }
 
@@ -103,8 +116,8 @@ setup_config() {
     "enabled": true,
     "response": "DTunnel",
     "listen": [
-      { "host": "0.0.0.0", "port": 443, "ssl": true },
-      { "host": "0.0.0.0", "port": 80, "ssl": false }
+      { "host": "0.0.0.0", "port": 443, "ssl": true, "ssh_port": 22, "buffer_size": 32000 },
+      { "host": "0.0.0.0", "port": 80, "ssl": false, "ssh_port": 22, "buffer_size": 32000 }
     ]
   },
   "dns": { "enabled": false, "listen": ":5300", "domain": "", "password": "openproto", "nat_redirect": true }
@@ -241,14 +254,14 @@ EOF
 
 main() {
   clear 2>/dev/null || true
-  local title="INSTALADOR DO OPENPROTO SERVER (ABERTO)"
-  local padding=4
-  local inner_width=$(( ${#title} + padding * 2 )) border
-  printf -v border '%*s' "${inner_width}" ''; border=${border// /═}
-  echo -e "${COLORS[TITLE]}╔${border}╗${COLORS[RESET]}"
-  echo -e "${COLORS[TITLE]}║${COLORS[SUCCESS]}$(printf '%*s' "${padding}" '')${title}$(printf '%*s' "${padding}" '')${COLORS[RESET]}${COLORS[TITLE]}║${COLORS[RESET]}"
-  echo -e "${COLORS[TITLE]}╚${border}╝${COLORS[RESET]}"
-  echo "  Sem token, sem licença, sem validação online."
+  local title="OPENPROTO SERVER"
+  local subtitle="instalador  •  proxy aberto, sem token"
+  local w=58 i
+  echo ""
+  printf "  ${COLORS[TITLE]}"; for ((i=0;i<w+2;i++)); do printf "═"; done; printf "${COLORS[RESET]}\n"
+  printf "  ${COLORS[TITLE]}║${COLORS[RESET]} %-58s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$title"
+  printf "  ${COLORS[TITLE]}║${COLORS[RESET]} %-58s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$subtitle"
+  printf "  ${COLORS[TITLE]}"; for ((i=0;i<w+2;i++)); do printf "═"; done; printf "${COLORS[RESET]}\n"
   echo ""
 
   check_root
