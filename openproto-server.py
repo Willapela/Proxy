@@ -537,6 +537,35 @@ def handle_http(client, addr, first_chunk):
         # Proxy HTTP absoluto: GET http://host/path
         m = re.match(r"https?://([^/:\s]+)(?::(\d+))?(/.*)?$", target)
         if m and method in ("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"):
+            # Compatibilidade DTunnel/HTTP Injector (payload clássico):
+            # o proto original responde 101 DTunnel e trata a conexão como
+            # túnel. O curl com -x http://... cai aqui e recebe esse 101,
+            # seguido do stream cru (SSH/raw) — não é proxy HTTP comum.
+            # Só intercepta request ABSOLUTO autenticado; GET / continua
+            # caindo no modo payload/SSH mais abaixo.
+            if username and (target.startswith("http://") or target.startswith("https://")):
+                ssh_port = ctx_ssh_port()
+                try:
+                    upstream = socket.create_connection(("127.0.0.1", ssh_port), timeout=15)
+                except OSError as e:
+                    send_http(client, 502, "Bad Gateway", f"upstream error: {e}".encode())
+                    return
+                try:
+                    client.sendall(
+                        f"HTTP/1.1 101 {ctx_response()}\r\n"
+                        f"Upgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\n"
+                        f"\r\n".encode()
+                    )
+                except OSError:
+                    upstream.close()
+                    return
+                log("INFO", f"101 DTunnel {username or '-'} {addr} {method} {target[:80]} -> 127.0.0.1:{ssh_port}")
+                with client, upstream:
+                    if rest:
+                        upstream.sendall(rest)
+                    relay(client, upstream)
+                return
             host = m.group(1)
             port = int(m.group(2) or (443 if target.startswith("https") else 80))
             path = m.group(3) or "/"
