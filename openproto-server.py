@@ -14,7 +14,9 @@ Funcionalidades (equivalentes às do menu/servidor DTProto, sem licença/token):
     --auth-system/--auth-file/--auth-url/--stats-file/--log-level etc.);
     --token é ignorado (não há licença neste servidor aberto)
   - Autenticação de usuários:
-      server.auth.system == true      -> usuários do Linux (shadow/PAM, roda como root)
+      server.auth.system == true      -> PAM via libpam (serviço "openproto-server",
+                                         /etc/pam.d/openproto-server); sem libpam,
+                                         fallback para /etc/shadow (spwd/crypt)
       server.auth.file == caminho     -> arquivo JSON de credenciais
       server.auth.url  == https://... -> POST JSON {username,password} p/ API externa
   - Estatísticas em server.stats_file (stats.json, formato do original:
@@ -26,6 +28,8 @@ Uso:
 """
 import argparse
 import base64
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -37,6 +41,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 
 CONFIG = {}
 STATS_FILE = "/etc/openproto/stats.json"
@@ -95,14 +100,144 @@ def save_stats():
 
 
 # ---------------------------------------------------------------- autenticação
+PAM_SERVICE = "openproto-server"
+_PAM_LOCAL = threading.local()
+_LIBPAM = None
+_LIBPAM_TRIED = False
+
+
+def _load_libpam():
+    global _LIBPAM, _LIBPAM_TRIED
+    if _LIBPAM_TRIED:
+        return _LIBPAM
+    _LIBPAM_TRIED = True
+    for name in ("libpam.so.0", ctypes.util.find_library("pam") or "", "libpam.so"):
+        if not name:
+            continue
+        try:
+            _LIBPAM = ctypes.CDLL(name, use_errno=True)
+            break
+        except OSError:
+            continue
+    if _LIBPAM is not None:
+        _LIBPAM.pam_start.restype = ctypes.c_int
+        _LIBPAM.pam_authenticate.restype = ctypes.c_int
+        _LIBPAM.pam_acct_mgmt.restype = ctypes.c_int
+        _LIBPAM.pam_end.restype = ctypes.c_int
+    return _LIBPAM
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+_PAM_CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(_PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+def _pam_conv(num_msg, msg, resp, appdata_ptr):
+    # PAM_PROMPT_ECHO_OFF=1 (senha), PAM_PROMPT_ECHO_ON=2 (usuário)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # strdup precisa retornar o ponteiro C cru: o PAM dá free() nele.
+        # Se usar restype=c_char_p, o ctypes copia pra bytes do Python e o
+        # free() cai em ponteiro inválido (crash).
+        libc.strdup.restype = ctypes.c_void_p
+        libc.strdup.argtypes = [ctypes.c_char_p]
+        libc.calloc.restype = ctypes.c_void_p
+        libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+        raw = libc.calloc(num_msg, ctypes.sizeof(_PamResponse))
+        if not raw:
+            return 1
+        responses = ctypes.cast(raw, ctypes.POINTER(_PamResponse))
+        for i in range(num_msg):
+            style = msg[i].contents.msg_style
+            if style == 1:
+                value = getattr(_PAM_LOCAL, "password", "") or ""
+            elif style == 2:
+                value = getattr(_PAM_LOCAL, "username", "") or ""
+            else:
+                value = ""
+            dup = libc.strdup(value.encode("utf-8", "ignore"))
+            responses[i].resp = ctypes.cast(dup, ctypes.c_char_p) if dup else None
+            responses[i].resp_retcode = 0
+        resp[0] = responses
+        return 0
+    except Exception:
+        return 1
+
+
+_PAM_CONV_CB = _PAM_CONV_FUNC(_pam_conv)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _PAM_CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def pam_service_name():
+    for name in ("openproto-server", "proto-server"):
+        if os.path.isfile(f"/etc/pam.d/{name}"):
+            return name
+    return PAM_SERVICE
+
+
+def auth_pam(username, password):
+    """Valida via libpam (pam_authenticate + pam_acct_mgmt), como o original.
+    Retorna True/False, ou None se a libpam não estiver disponível."""
+    lib = _load_libpam()
+    if lib is None:
+        return None
+    _PAM_LOCAL.username = username
+    _PAM_LOCAL.password = password
+    conv = _PamConv(_PAM_CONV_CB, None)
+    handle = ctypes.c_void_p()
+    ret = lib.pam_start(
+        pam_service_name().encode(),
+        (username or "").encode("utf-8", "ignore"),
+        ctypes.byref(conv),
+        ctypes.byref(handle),
+    )
+    if ret != 0:
+        log("WARN", f"PAM pam_start falhou (ret={ret}); usando fallback shadow")
+        return None
+    try:
+        ret = lib.pam_authenticate(handle, 0)
+        if ret != 0:
+            return False
+        ret = lib.pam_acct_mgmt(handle, 0)
+        return ret == 0
+    except Exception as e:
+        log("WARN", f"PAM falhou: {e}")
+        return None
+    finally:
+        try:
+            lib.pam_end(handle, ret)
+        except Exception:
+            pass
+        _PAM_LOCAL.username = ""
+        _PAM_LOCAL.password = ""
+
+
 def auth_system(username, password):
-    """Usuário do sistema Linux. O serviço roda como root (systemd), então
-    validamos contra /etc/shadow (mesma base do PAM pam_unix)."""
+    """Usuário do sistema Linux via PAM (libpam). Se a libpam não existir,
+    cai para a leitura direta de /etc/shadow (mesma base do pam_unix)."""
+    pam_result = auth_pam(username, password)
+    if pam_result is not None:
+        return pam_result
     try:
         import spwd
         import crypt
     except ImportError:
-        log("WARN", "módulo spwd/crypt indisponível; auth system negada")
+        log("WARN", "libpam e spwd/crypt indisponíveis; auth system negada")
         return False
     try:
         entry = spwd.getspnam(username)
@@ -186,16 +321,48 @@ def authenticate(username, password):
 
 
 def parse_basic(headers):
-    raw = headers.get("proxy-authorization") or headers.get("authorization") or ""
-    if raw.lower().startswith("basic "):
-        try:
-            decoded = base64.b64decode(raw[6:].strip()).decode("utf-8", "ignore")
-            if ":" in decoded:
-                user, pw = decoded.split(":", 1)
-                return user, pw
-        except Exception:
-            pass
+    # 1) Proxy-Authorization / Authorization (Basic) — o normal e o que a
+    #    Cloudflare preserva em requisições HTTP comuns.
+    for key in ("proxy-authorization", "authorization"):
+        raw = headers.get(key) or ""
+        if raw.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(raw[6:].strip()).decode("utf-8", "ignore")
+                if ":" in decoded:
+                    user, pw = decoded.split(":", 1)
+                    return user, pw
+            except Exception:
+                pass
+    # 2) Headers extras usados por clientes HTTP Injector/Custom atrás da
+    #    Cloudflare (nuvem laranja apaga o Proxy-Authorization).
+    user = headers.get("x-proxy-user") or headers.get("x-user") or headers.get("x-username") or ""
+    pw = headers.get("x-proxy-pass") or headers.get("x-pass") or headers.get("x-password") or ""
+    if user:
+        return user, pw
+    # 3) Cookie de sessão simples: user=...; pass=...
+    cookie = headers.get("cookie") or ""
+    if cookie:
+        parts = {}
+        for pair in cookie.split(";"):
+            if "=" in pair:
+                k, v = pair.strip().split("=", 1)
+                parts[k.strip().lower()] = v.strip()
+        if parts.get("user"):
+            return parts["user"], parts.get("pass", "")
     return "", ""
+
+
+def parse_query_credentials(target):
+    """Fallback atrás da Cloudflare: ?user=...&pass=... na URL pedida."""
+    if "?" not in target:
+        return "", ""
+    query = target.split("?", 1)[1]
+    params = {}
+    for pair in query.split("&"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            params[k.strip().lower()] = urllib.parse.unquote(v.strip())
+    return params.get("user", ""), params.get("pass", "")
 
 
 # --------------------------------------------------------------------- relay
@@ -275,13 +442,29 @@ def handle_http(client, addr, first_chunk):
             headers[k.strip().lower()] = v.strip()
 
     username, password = parse_basic(headers)
+
+    if not username:
+        # Atrás da Cloudflare (nuvem laranja) o Proxy-Authorization some;
+        # aceita ?user=...&pass=... como último recurso.
+        username, password = parse_query_credentials(target)
     auth_cfg = CONFIG.get("server", {}).get("auth", {})
     if auth_cfg and not authenticate(username, password):
         send_http(
             client, 407, "Proxy Authentication Required", b"Authentication required",
             extra='Proxy-Authenticate: Basic realm="DTunnel"\r\n',
         )
-        log("WARN", f"auth negada de {addr} user={username!r} method={method}")
+        cf_ip = headers.get("cf-connecting-ip", "")
+        cf_ray = headers.get("cf-ray", "")
+        tem_proxy_auth = "proxy-authorization" in headers
+        tem_auth = "authorization" in headers
+        log(
+            "WARN",
+            f"auth negada de {addr} user={username!r} method={method} "
+            f"target={target[:80]!r} host={headers.get('host', '')!r} "
+            f"proxy_auth={tem_proxy_auth} auth={tem_auth} "
+            f"cf_ip={cf_ip!r} cf_ray={cf_ray!r} "
+            f"headers={','.join(sorted(headers.keys()))}",
+        )
         return
 
     if username:
