@@ -5,13 +5,20 @@ openproto-server.py - Servidor proxy aberto (alternativa ao DTProto Server)
 Funcionalidades (equivalentes às do menu/servidor DTProto, sem licença/token):
   - Proxy HTTP/HTTPS (CONNECT) nas portas do config (proxy.listen, ex.: 80 e 443/ssl)
   - Proxy HTTP absoluto (GET http://...) para navegação
-  - Resposta HTTP simples com a mensagem configurada (proxy.response, padrão "DTunnel")
-  - Modo raw/SSH: conexão não-HTTP é encaminhada para 127.0.0.1:server.ssh_port
+  - Resposta HTTP simples com a mensagem configurada (proxy.response ou
+    proxy.listen[].response/message, padrão "DTunnel")
+  - Modo raw/SSH: conexão não-HTTP é encaminhada para 127.0.0.1:<ssh_port da porta
+    ou server.ssh_port>
+  - Flags compatíveis com o binário original (--config/--token/--validate/
+    --version/--listen/--proxy/--ssh-port/--buffer-size/--response/--cert/
+    --auth-system/--auth-file/--auth-url/--stats-file/--log-level etc.);
+    --token é ignorado (não há licença neste servidor aberto)
   - Autenticação de usuários:
       server.auth.system == true      -> usuários do Linux (shadow/PAM, roda como root)
       server.auth.file == caminho     -> arquivo JSON de credenciais
       server.auth.url  == https://... -> POST JSON {username,password} p/ API externa
-  - Estatísticas em server.stats_file (stats.json)
+  - Estatísticas em server.stats_file (stats.json, formato do original:
+    {"online": N, "users": {...}, ...})
   - Sem --token/licença: a validação comercial do binário original NÃO é reproduzida.
 
 Uso:
@@ -39,6 +46,16 @@ ONLINE = set()
 ONLINE_LOCK = threading.Lock()
 TOTAL = {"connections": 0}
 STATS_LOCK = threading.Lock()
+# Contexto da porta atual (mensagem/SSH por listener, como no menu original)
+_CTX = threading.local()
+
+
+def ctx_response():
+    return getattr(_CTX, "response", None) or RESPONSE_MSG
+
+
+def ctx_ssh_port():
+    return int(getattr(_CTX, "ssh_port", None) or SSH_PORT)
 
 
 def log(level, msg):
@@ -52,15 +69,17 @@ def load_config(path):
         CONFIG = json.load(f)
     server = CONFIG.get("server", {})
     STATS_FILE = server.get("stats_file", STATS_FILE)
-    SSH_PORT = int(server.get("ssh_port", 22))
+    SSH_PORT = int(server.get("ssh_port", 22) or 22)
     RESPONSE_MSG = str(CONFIG.get("proxy", {}).get("response", RESPONSE_MSG))
     return CONFIG
 
 
 def save_stats():
     with STATS_LOCK:
+        users = {u: {"online_since": int(time.time())} for u in sorted(ONLINE)}
         data = {
             "online": len(ONLINE),
+            "users": users,
             "users_online": sorted(ONLINE),
             "total_connections": TOTAL["connections"],
             "updated_at": int(time.time()),
@@ -205,7 +224,7 @@ def relay(client, upstream):
 def send_http(client, code, reason, body=b"", extra=""):
     resp = (
         f"HTTP/1.1 {code} {reason}\r\n"
-        f"Server: {RESPONSE_MSG}\r\n"
+        f"Server: {ctx_response()}\r\n"
         f"Content-Type: text/plain; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n{extra}\r\n"
@@ -219,9 +238,10 @@ def send_http(client, code, reason, body=b"", extra=""):
 # ------------------------------------------------------------------ handlers
 def handle_raw(client, addr):
     """Conexão não-HTTP: encaminha para o SSH local (ssh_port)."""
-    log("INFO", f"raw/SSH {addr} -> 127.0.0.1:{SSH_PORT}")
+    port = ctx_ssh_port()
+    log("INFO", f"raw/SSH {addr} -> 127.0.0.1:{port}")
     try:
-        upstream = socket.create_connection(("127.0.0.1", SSH_PORT), timeout=10)
+        upstream = socket.create_connection(("127.0.0.1", port), timeout=10)
     except OSError as e:
         log("WARN", f"upstream SSH indisponível: {e}")
         client.close()
@@ -317,7 +337,7 @@ def handle_http(client, addr, first_chunk):
             return
 
         # Origem simples (GET /): página/banners como o --response do original
-        body = f"{RESPONSE_MSG}\r\nopenproto-server (proxy aberto, sem token)\r\n".encode()
+        body = f"{ctx_response()}\r\nopenproto-server (proxy aberto, sem token)\r\n".encode()
         send_http(client, 200, "OK", body)
     finally:
         if username:
@@ -360,7 +380,7 @@ def handle_client(client, addr, use_ssl, ssl_ctx):
             # raw: devolve os bytes já lidos para o upstream SSH
             try:
                 probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                probe.connect(("127.0.0.1", SSH_PORT))
+                probe.connect(("127.0.0.1", ctx_ssh_port()))
                 probe.sendall(first)
                 with client, probe:
                     relay(client, probe)
@@ -396,18 +416,29 @@ def serve_listener(spec, ssl_ctx):
     host = str(spec.get("host", "0.0.0.0"))
     port = int(spec.get("port", 443))
     use_ssl = bool(spec.get("ssl", False))
+    resp = spec.get("response") or spec.get("message")
+    ssh_p = spec.get("ssh_port") or spec.get("ssh")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
     srv.listen(128)
     log("INFO", f"proxy escutando em {host}:{port} ssl={use_ssl}")
+
+    def _handle(client, addr):
+        _CTX.response = str(resp) if resp else None
+        try:
+            _CTX.ssh_port = int(ssh_p) if ssh_p else None
+        except (TypeError, ValueError):
+            _CTX.ssh_port = None
+        handle_client(client, addr, use_ssl, ssl_ctx)
+
     while True:
         try:
             client, addr = srv.accept()
         except OSError:
             break
         threading.Thread(
-            target=handle_client, args=(client, addr, use_ssl, ssl_ctx), daemon=True
+            target=_handle, args=(client, addr), daemon=True
         ).start()
 
 
@@ -417,6 +448,38 @@ def main():
     ap.add_argument("--validate", action="store_true", help="modo compatível: sempre válido (sem licença)")
     ap.add_argument("--token", default=None, help="ignorado (não há licença neste servidor aberto)")
     ap.add_argument("--version", action="store_true")
+    # Flags compatíveis com o binário original (sobrepõem o config quando presentes)
+    ap.add_argument("-l", "--listen", default=None, help="listeners extras: porta[,ssl:porta]")
+    ap.add_argument("--proxy", action="store_true", help="compat: habilita proxy")
+    ap.add_argument("--ssh-port", type=int, default=None)
+    ap.add_argument("--ssh-only", action="store_true", help="compat: apenas documenta o modo SSH")
+    ap.add_argument("--buffer-size", type=int, default=None)
+    ap.add_argument("--response", default=None, help="mensagem HTTP (--response do original)")
+    ap.add_argument("--cert", default=None)
+    ap.add_argument("--log-level", default=None)
+    ap.add_argument("--auth-system", action="store_true")
+    ap.add_argument("--auth-file", default=None)
+    ap.add_argument("--auth-url", default=None)
+    ap.add_argument("--stats-file", default=None)
+    ap.add_argument("--virtual-subnet-cidr", default=None)
+    ap.add_argument("--tun", default=None)
+    ap.add_argument("--tun-buffer-size", type=int, default=None)
+    ap.add_argument("--protocol", default=None)
+    ap.add_argument("--client-cleanup-interval", type=int, default=None)
+    ap.add_argument("--client-inactive-timeout", type=int, default=None)
+    ap.add_argument("--dns", action="store_true", help="compat: SlowDNS detalhado fica no serviço iodine")
+    ap.add_argument("--dns-listen", default=None)
+    ap.add_argument("--dns-domain", default=None)
+    ap.add_argument("--dns-ns", default=None)
+    ap.add_argument("--dns-privkey", default=None)
+    ap.add_argument("--dns-privkey-file", default=None)
+    ap.add_argument("--dns-pubkey-file", default=None)
+    ap.add_argument("--dns-mtu", type=int, default=None)
+    ap.add_argument("--dns-ssh-port", type=int, default=None)
+    ap.add_argument("--dns-ssh-only", action="store_true")
+    ap.add_argument("--dns-gen-key", action="store_true", help="compat: gera par X25519 do SlowDNS")
+    ap.add_argument("--dns-pubkey", action="store_true", help="compat: imprime chave pública do SlowDNS")
+    ap.add_argument("--dns-sniff-timeout-ms", type=int, default=None)
     args = ap.parse_args()
 
     if args.version:
@@ -425,9 +488,49 @@ def main():
     if args.validate:
         print("token validation disabled (open server)")
         return 0
+    if args.dns_gen_key or args.dns_pubkey:
+        print("SlowDNS neste servidor aberto usa iodine (menu openproto > 09).")
+        print("Nenhuma chave X25519 gerada/impressa por este binário.")
+        return 0
 
     load_config(args.config)
     log("INFO", f"Loaded configuration from {args.config}")
+    # Overrides de CLI (mesma precedência do binário original)
+    server_cfg = CONFIG.setdefault("server", {})
+    proxy_cfg_cli = CONFIG.setdefault("proxy", {})
+    if args.stats_file:
+        server_cfg["stats_file"] = args.stats_file
+        globals()["STATS_FILE"] = args.stats_file
+    if args.ssh_port:
+        server_cfg["ssh_port"] = args.ssh_port
+        globals()["SSH_PORT"] = args.ssh_port
+    if args.response:
+        proxy_cfg_cli["response"] = args.response
+        globals()["RESPONSE_MSG"] = args.response
+    if args.cert:
+        proxy_cfg_cli["cert"] = args.cert
+    if args.auth_system:
+        server_cfg["auth"] = {"system": True}
+    elif args.auth_file:
+        server_cfg["auth"] = {"file": args.auth_file}
+    elif args.auth_url:
+        server_cfg["auth"] = {"url": args.auth_url}
+    if args.listen:
+        extra = []
+        for part in str(args.listen).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if part.lower().startswith("ssl:"):
+                extra.append({"host": "0.0.0.0", "port": int(part[4:]), "ssl": True})
+            elif ":" in part:
+                h, _, p = part.rpartition(":")
+                extra.append({"host": h or "0.0.0.0", "port": int(p), "ssl": False})
+            else:
+                extra.append({"host": "0.0.0.0", "port": int(part), "ssl": False})
+        proxy_cfg_cli["listen"] = (proxy_cfg_cli.get("listen") or []) + extra
+    if args.proxy:
+        proxy_cfg_cli["enabled"] = True
     save_stats()
 
     proxy_cfg = CONFIG.get("proxy", {})
