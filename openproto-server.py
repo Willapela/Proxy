@@ -230,6 +230,10 @@ def auth_pam(username, password):
 def auth_system(username, password):
     """Usuário do sistema Linux via PAM (libpam). Se a libpam não existir,
     cai para a leitura direta de /etc/shadow (mesma base do pam_unix)."""
+    if not username:
+        # Sem usuário não há o que autenticar: nega sem chamar o PAM
+        # (evita o ruído "user unknown" do pam_unix no log do sistema).
+        return False
     pam_result = auth_pam(username, password)
     if pam_result is not None:
         return pam_result
@@ -320,23 +324,40 @@ def authenticate(username, password):
     return True
 
 
+def _decode_basic(raw):
+    raw = (raw or "").strip()
+    if raw.lower().startswith("basic "):
+        raw = raw[6:].strip()
+    try:
+        decoded = base64.b64decode(raw).decode("utf-8", "ignore")
+    except Exception:
+        return "", ""
+    if ":" in decoded:
+        user, pw = decoded.split(":", 1)
+        return user, pw
+    return "", ""
+
+
 def parse_basic(headers):
-    # 1) Proxy-Authorization / Authorization (Basic) — o normal e o que a
-    #    Cloudflare preserva em requisições HTTP comuns.
-    for key in ("proxy-authorization", "authorization"):
+    # 1) Proxy-Authorization / Authorization (Basic) — o normal em conexão
+    #    direta. Atrás da Cloudflare laranja o Proxy-Authorization é
+    #    descartado, por isso as fontes 2-4 abaixo importam.
+    for key in ("proxy-authorization", "x-proxy-authorization", "authorization", "x-authorization"):
         raw = headers.get(key) or ""
-        if raw.lower().startswith("basic "):
-            try:
-                decoded = base64.b64decode(raw[6:].strip()).decode("utf-8", "ignore")
-                if ":" in decoded:
-                    user, pw = decoded.split(":", 1)
-                    return user, pw
-            except Exception:
-                pass
-    # 2) Headers extras usados por clientes HTTP Injector/Custom atrás da
-    #    Cloudflare (nuvem laranja apaga o Proxy-Authorization).
-    user = headers.get("x-proxy-user") or headers.get("x-user") or headers.get("x-username") or ""
-    pw = headers.get("x-proxy-pass") or headers.get("x-pass") or headers.get("x-password") or ""
+        if raw:
+            user, pw = _decode_basic(raw)
+            if user:
+                return user, pw
+    # 2) Headers extras usados por DTunnel/HTTP Injector (payload) atrás da
+    #    Cloudflare — a nuvem laranja preserva estes headers comuns.
+    user = (
+        headers.get("x-proxy-user") or headers.get("x-user") or headers.get("x-username")
+        or headers.get("x-auth-user") or headers.get("x-forwarded-user") or ""
+    )
+    pw = (
+        headers.get("x-proxy-pass") or headers.get("x-pass") or headers.get("x-password")
+        or headers.get("x-auth-pass") or headers.get("x-passwd") or ""
+    )
     if user:
         return user, pw
     # 3) Cookie de sessão simples: user=...; pass=...
@@ -348,12 +369,12 @@ def parse_basic(headers):
                 k, v = pair.strip().split("=", 1)
                 parts[k.strip().lower()] = v.strip()
         if parts.get("user"):
-            return parts["user"], parts.get("pass", "")
+            return parts["user"], parts.get("pass") or parts.get("password") or parts.get("passwd") or ""
     return "", ""
 
 
 def parse_query_credentials(target):
-    """Fallback atrás da Cloudflare: ?user=...&pass=... na URL pedida."""
+    """Fallback atrás da Cloudflare: ?user=...&pass=... (ou username/password)."""
     if "?" not in target:
         return "", ""
     query = target.split("?", 1)[1]
@@ -362,7 +383,31 @@ def parse_query_credentials(target):
         if "=" in pair:
             k, v = pair.split("=", 1)
             params[k.strip().lower()] = urllib.parse.unquote(v.strip())
-    return params.get("user", ""), params.get("pass", "")
+    user = params.get("user") or params.get("username") or params.get("u") or ""
+    pw = params.get("pass") or params.get("password") or params.get("passwd") or params.get("p") or ""
+    return user, pw
+
+
+def is_payload_tunnel(method, target, headers, username):
+    """Modo payload do DTunnel/HTTP Injector: o app manda um GET/POST comum
+    (origin-form, ex.: GET /) e espera o servidor responder 200 e abrir o
+    túnel cru para o SSH. Atrás da Cloudflare esse request chega como
+    GET / com headers cf-*; em conexão direta com headers X-Proxy-* também.
+    Requests CONNECT e proxy absoluto (http://...) NÃO entram aqui."""
+    if not target.startswith("/"):
+        return False
+    proxy_cfg = CONFIG.get("proxy", {})
+    if proxy_cfg.get("tunnel") is True or proxy_cfg.get("payload_tunnel") is True:
+        return True
+    flag = (headers.get("x-tunnel") or headers.get("x-payload-mode") or "").strip().lower()
+    if flag and flag not in ("0", "false", "no", "off"):
+        return True
+    tem_cf = any(k in headers for k in ("cf-ray", "cf-connecting-ip", "x-forwarded-proto"))
+    tem_cred_header = any(
+        k in headers
+        for k in ("x-proxy-user", "x-user", "x-username", "x-auth-user", "x-proxy-authorization")
+    )
+    return bool(username and (tem_cf or tem_cred_header))
 
 
 # --------------------------------------------------------------------- relay
@@ -520,6 +565,28 @@ def handle_http(client, addr, first_chunk):
             return
 
         # Origem simples (GET /): página/banners como o --response do original
+        # Modo payload DTunnel/HTTP Injector: GET / autenticado (direto com
+        # X-Proxy-* ou via Cloudflare com cf-*) = túnel cru para o SSH.
+        if is_payload_tunnel(method, target, headers, username):
+            ssh_port = ctx_ssh_port()
+            try:
+                upstream = socket.create_connection(("127.0.0.1", ssh_port), timeout=15)
+            except OSError as e:
+                send_http(client, 502, "Bad Gateway", f"upstream error: {e}".encode())
+                return
+            try:
+                client.sendall(
+                    f"HTTP/1.1 200 OK\r\nServer: {ctx_response()}\r\n\r\n".encode()
+                )
+            except OSError:
+                upstream.close()
+                return
+            log("INFO", f"payload tunnel {username or '-'} {addr} -> 127.0.0.1:{ssh_port}")
+            with client, upstream:
+                if rest:
+                    upstream.sendall(rest)
+                relay(client, upstream)
+            return
         body = f"{ctx_response()}\r\nopenproto-server (proxy aberto, sem token)\r\n".encode()
         send_http(client, 200, "OK", body)
     finally:
