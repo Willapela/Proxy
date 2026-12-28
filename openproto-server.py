@@ -48,6 +48,10 @@ STATS_FILE = "/etc/openproto/stats.json"
 SSH_PORT = 22
 RESPONSE_MSG = "DTunnel"
 ONLINE = set()
+HTTP_ONLINE = set()
+SSH_ONLINE = set()
+ONLINE_SINCE = {}
+SSH_SINCE = {}
 ONLINE_LOCK = threading.Lock()
 TOTAL = {"connections": 0}
 STATS_LOCK = threading.Lock()
@@ -82,8 +86,16 @@ def load_config(path):
 def save_stats():
     with STATS_LOCK:
         now = int(time.time())
-        users_list = sorted(ONLINE)
-        users = {u: {"online_since": now} for u in users_list}
+        with ONLINE_LOCK:
+            combined = set(HTTP_ONLINE) | set(SSH_ONLINE)
+            ONLINE.clear()
+            ONLINE.update(combined)
+            since = {
+                u: (ONLINE_SINCE.get(u) or SSH_SINCE.get(u) or now)
+                for u in combined
+            }
+        users_list = sorted(combined)
+        users = {u: {"online_since": since[u]} for u in users_list}
         data = {
             "online": len(users_list),
             "users": users,
@@ -109,27 +121,50 @@ def ssh_online_users():
     sem isto o stats fica vazio mesmo com cliente conectado — que era
     o caso do checkuser não enxergar ninguém no OpenProto.
     """
+    """Retorna None se o `who` falhar (mantém o estado anterior)."""
     users = set()
     try:
         out = subprocess.run(
             ["who"], capture_output=True, text=True, timeout=5
         ).stdout
     except Exception:
-        return users
+        return None
     for line in out.splitlines():
         parts = line.split()
-        if parts:
-            users.add(parts[0])
+        if len(parts) < 2:
+            continue
+        user, tty = parts[0], parts[1]
+        if not tty.startswith("pts/"):
+            continue
+        host = ""
+        for tok in reversed(parts):
+            if tok.startswith("(") and tok.endswith(")"):
+                host = tok[1:-1]
+                break
+        # O túnel do OpenProto chega no SSH como 127.0.0.1. SSH direto
+        # (sua sessão admin na VPS) vem do IP externo e não deve contar
+        # como usuário online do proxy/checkuser.
+        if host and host not in ("127.0.0.1", "::1", "localhost"):
+            continue
+        users.add(user)
     return users
 
 
 def refresh_stats_with_ssh():
-    """Atualiza ONLINE com os usuários HTTP + sessões SSH ativas."""
-    global ONLINE
+    """Reconstrói SSH_ONLINE do zero a cada ciclo (sem usuários presos)."""
     ssh_users = ssh_online_users()
-    if ssh_users:
-        with ONLINE_LOCK:
-            ONLINE = set(ONLINE) | ssh_users
+    if ssh_users is None:
+        save_stats()
+        return set()
+    now = int(time.time())
+    with ONLINE_LOCK:
+        for u in list(SSH_ONLINE):
+            if u not in ssh_users:
+                SSH_SINCE.pop(u, None)
+        for u in ssh_users:
+            SSH_SINCE.setdefault(u, now)
+        SSH_ONLINE.clear()
+        SSH_ONLINE.update(ssh_users)
     save_stats()
     return ssh_users
 
@@ -622,7 +657,8 @@ def handle_http(client, addr, first_chunk):
 
     if username:
         with ONLINE_LOCK:
-            ONLINE.add(username)
+            HTTP_ONLINE.add(username)
+            ONLINE_SINCE.setdefault(username, int(time.time()))
         save_stats()
     try:
         if method == "CONNECT":
@@ -729,7 +765,8 @@ def handle_http(client, addr, first_chunk):
     finally:
         if username:
             with ONLINE_LOCK:
-                ONLINE.discard(username)
+                HTTP_ONLINE.discard(username)
+                ONLINE_SINCE.pop(username, None)
             save_stats()
 
 
