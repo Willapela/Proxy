@@ -3,7 +3,8 @@
 #  openproto - Menu de gerenciamento do openproto-server
 #  Funções equivalentes às do menu do DTProto, SEM token/licença:
 #    1 Serviço | 2 Portas | 3 Autenticação | 4 Usuários
-#    5 SlowDNS (iodine) | 6 Logs | 7 Atualizar/reiniciar | 0 Sair
+#    5 Logs | 6 Atualizar/reiniciar | 7 Desinstalar | 8 Stats
+#    9 SlowDNS (iodine) | 0 Sair
 # ============================================================
 set -uo pipefail
 
@@ -17,10 +18,15 @@ BINARY_PATH="/usr/local/bin/openproto-server"
 DNS_SERVICE="openproto-dns.service"
 VERSION_FILE="${CONFIG_DIR}/VERSION"
 
+# ------------------------------------------------------------ cores / caixa
 declare -A COLORS=(
   [INFO]=$'\033[1;36m' [WARN]=$'\033[1;33m' [ERROR]=$'\033[1;31m'
   [SUCCESS]=$'\033[1;32m' [TITLE]=$'\033[1;34m' [PROMPT]=$'\033[1;33m' [RESET]=$'\033[0m'
+  [DIM]=$'\033[2m' [BOLD]=$'\033[1m' [CYAN]=$'\033[1;36m'
+  [GREEN]=$'\033[1;32m' [RED]=$'\033[1;31m' [YELLOW]=$'\033[1;33m'
 )
+BOX_W=60
+
 print_message() {
   local type="$1"; shift; local prefix="[INFO]"
   case "$type" in
@@ -45,29 +51,79 @@ update_config() { # update_config [jq args...] 'filtro'
   rm -f "$tmp"; print_message "ERROR" "Falha ao atualizar ${CONFIG_FILE}."; return 1
 }
 restart_service() { systemctl restart "${SERVICE_NAME}" 2>/dev/null; }
-draw_header() {
-  clear 2>/dev/null || true
-  echo -e "${COLORS[TITLE]}╔══════════════════════════════════════════════════════╗${COLORS[RESET]}"
-  printf "${COLORS[TITLE]}║${COLORS[RESET]} %-52s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$1"
-  [[ -n "${2:-}" ]] && printf "${COLORS[TITLE]}║${COLORS[RESET]} %-52s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$2"
-  echo -e "${COLORS[TITLE]}╚══════════════════════════════════════════════════════╝${COLORS[RESET]}"
-  echo ""
-}
-draw_box_line() { printf "  %s\n" "$1"; }
-draw_menu_option() { printf "  ${COLORS[PROMPT]}%s${COLORS[RESET]}  %s\n" "$1" "$2"; }
 wait_for_enter() { read -rp "$(echo -e "${COLORS[PROMPT]}Pressione ENTER para voltar...${COLORS[RESET]}")" _ || true; }
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 
+# Desenha a caixa completa (largura fixa, sempre alinhada)
+# Uso: draw_box <titulo> <subtitulo> ; depois linhas com box_line/box_sep/box_opts
+box_top()    { printf "  ${COLORS[TITLE]}╔"; printf '═%.0s' $(seq 1 $BOX_W); printf "╗${COLORS[RESET]}\n"; }
+box_mid()    { printf "  ${COLORS[TITLE]}╠"; printf '═%.0s' $(seq 1 $BOX_W); printf "╣${COLORS[RESET]}\n"; }
+box_bot()    { printf "  ${COLORS[TITLE]}╚"; printf '═%.0s' $(seq 1 $BOX_W); printf "╝${COLORS[RESET]}\n"; }
+box_line() { # box_line "texto" — linha simples dentro da caixa
+  local text="$1"
+  local pad=$(( BOX_W - ${#text} - 2 ))
+  (( pad < 0 )) && pad=0
+  printf "  ${COLORS[TITLE]}║${COLORS[RESET]} %s%*s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$text" "$pad" ""
+}
+box_kv() { # box_kv "Rotulo:" "valor" [cor_valor]
+  local label="$1" value="${2:-}" color="${3:-}"
+  local pad=$(( BOX_W - 18 - ${#value} ))
+  (( pad < 0 )) && pad=0
+  printf "  ${COLORS[TITLE]}║${COLORS[RESET]}  ${COLORS[BOLD]}%-14s${COLORS[RESET]} ${color}%s${COLORS[RESET]}%*s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$label" "$value" "$pad" ""
+}
+box_title() { # box_title "texto" — título centralizado em negrito
+  local text="$1"
+  local pad=$(( (BOX_W - ${#text}) / 2 ))
+  (( pad < 0 )) && pad=0
+  printf "  ${COLORS[TITLE]}║${COLORS[RESET]}%*s${COLORS[BOLD]}%s${COLORS[RESET]}%*s${COLORS[TITLE]}║${COLORS[RESET]}\n" "$pad" "" "$text" "$(( BOX_W - pad - ${#text} ))" ""
+}
+box_opts() { # box_opts "01" "TEXTO" "02" "TEXTO" — duas colunas de opções
+  local n1="$1" t1="$2" n2="${3:-}" t2="${4:-}"
+  local left="${COLORS[ERROR]}[${n1}]${COLORS[RESET]} • ${t1}"
+  local left_len=$(( 4 + 3 + ${#t1} ))
+  if [[ -n "$n2" ]]; then
+    local right="${COLORS[ERROR]}[${n2}]${COLORS[RESET]} • ${t2}"
+    local pad=$(( BOX_W - 2 - left_len - (4 + 3 + ${#t2}) ))
+    (( pad < 1 )) && pad=1
+    printf "  ${COLORS[TITLE]}║${COLORS[RESET]}  %s%*s%s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$left" "$pad" "" "$right"
+  else
+    local pad=$(( BOX_W - 2 - left_len ))
+    (( pad < 0 )) && pad=0
+    printf "  ${COLORS[TITLE]}║${COLORS[RESET]}  %s%*s ${COLORS[TITLE]}║${COLORS[RESET]}\n" "$left" "$pad" ""
+  fi
+}
+draw_header() { # cabeçalho simples das telas internas (mesmo estilo da caixa principal)
+  clear 2>/dev/null || true
+  echo ""
+  box_top
+  box_title "$1"
+  [[ -n "${2:-}" ]] && box_line "$2"
+  box_bot
+  echo ""
+}
+draw_box_line() { printf "  ${COLORS[INFO]}▸${COLORS[RESET]} %s\n" "$1"; }
+draw_menu_option() { printf "  ${COLORS[BOLD]}${COLORS[PROMPT]}[%s]${COLORS[RESET]}  %s\n" "$1" "$2"; }
+footer_line() { printf "  ${COLORS[DIM]}══════════════════════════════════════════════════════════════${COLORS[RESET]}\n"; }
+
 get_service_status() {
-  if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then echo -e "${COLORS[SUCCESS]}Online${COLORS[RESET]}";
-  else echo -e "${COLORS[ERROR]}Offline${COLORS[RESET]}"; fi
+  if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then echo -e "${COLORS[SUCCESS]}● Online${COLORS[RESET]}";
+  else echo -e "${COLORS[ERROR]}● Offline${COLORS[RESET]}"; fi
 }
 get_online_users() { jq -r '.online // 0' "${STATS_FILE}" 2>/dev/null || echo 0; }
-get_installed_version() { cat "${VERSION_FILE}" 2>/dev/null || echo "openproto 1.0.0"; }
+get_installed_version() { cat "${VERSION_FILE}" 2>/dev/null || echo "1.0.0"; }
+get_ports_summary() {
+  local out="" p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    [[ -n "$out" ]] && out="${out},"
+    out="${out}${p}"
+  done < <(jq -r '.proxy.listen[]? | "\(.port)\(if .ssl then " (SSL)" else "" end)"' "${CONFIG_FILE}" 2>/dev/null)
+  echo "${out:-Nenhuma}"
+}
 get_auth_description() {
-  if [[ "$(get_config_value '.server.auth.system')" == "true" ]]; then echo "PAM / Sistema (usuários Linux)";
-  elif [[ -n "$(get_config_value '.server.auth.file')" ]]; then echo "Arquivo: $(get_config_value '.server.auth.file')";
-  elif [[ -n "$(get_config_value '.server.auth.url')" ]]; then echo "URL externa: $(get_config_value '.server.auth.url')";
+  if [[ "$(get_config_value '.server.auth.system')" == "true" ]]; then echo "PAM / Sistema";
+  elif [[ -n "$(get_config_value '.server.auth.file')" ]]; then echo "Arquivo JSON";
+  elif [[ -n "$(get_config_value '.server.auth.url')" ]]; then echo "URL externa";
   else echo "Desativada"; fi
 }
 get_dns_enabled() { jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null || echo false; }
@@ -90,24 +146,31 @@ ensure_dns_iptables() {
 
 # ------------------------------------------------------------------- telas
 display_main_menu() {
-  draw_header "DTUNNEL OPENPROTO SERVER • $(get_installed_version)"
-  draw_box_line "Status:      $(get_service_status)"
-  draw_box_line "Conectados:  ${COLORS[SUCCESS]}$(get_online_users)${COLORS[RESET]}"
-  draw_box_line "Portas:      $(jq -c '.proxy.listen' "${CONFIG_FILE}" 2>/dev/null || echo 'Nenhuma')"
-  draw_box_line "Auth:        $(get_auth_description)"
-  draw_box_line "SlowDNS:     $(get_dns_summary)"
-  draw_box_line "Modo:        ${COLORS[INFO]}ABERTO (sem token/licença)${COLORS[RESET]}"
+  local status_text status_color
+  if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+    status_text="EM EXECUÇÃO (ONLINE)"; status_color="${COLORS[SUCCESS]}"
+  else
+    status_text="DESLIGADO (OFFLINE)"; status_color="${COLORS[ERROR]}"
+  fi
+  local stats_path; stats_path=$(get_config_value '.server.stats_file'); stats_path="${stats_path:-${STATS_FILE}}"
+  clear 2>/dev/null || true
   echo ""
-  draw_menu_option "01" "GERENCIAR SERVIÇO"
-  draw_menu_option "02" "GERENCIAR PORTAS"
-  draw_menu_option "03" "AUTENTICAÇÃO DE USUÁRIOS"
-  draw_menu_option "04" "USUÁRIOS (criar/listar/remover)"
-  draw_menu_option "05" "LOGS"
-  draw_menu_option "06" "ATUALIZAR SERVIDOR"
-  draw_menu_option "07" "DESINSTALAR"
-  draw_menu_option "08" "ARQUIVO DE STATS"
-  draw_menu_option "09" "GERENCIAR SLOWDNS"
-  draw_menu_option "00" "SAIR"
+  box_top
+  box_title "OPENPROTO SERVER v$(get_installed_version)"
+  box_mid
+  box_kv "Status:" "$status_text" "$status_color"
+  box_kv "Conectados:" "$(get_online_users)"
+  box_line "  Stats:  $stats_path"
+  box_line "  Portas: $(get_ports_summary)"
+  box_line "  Auth:   $(get_auth_description)"
+  box_line "  SlowDNS: $(if [[ "$(get_dns_enabled)" == "true" ]]; then echo "Ativo ($(get_config_value '.dns.domain'))"; else echo "Desativado"; fi)"
+  box_mid
+  box_opts "01" "GERENCIAR SERVIÇO"    "05" "VER LOGS"
+  box_opts "02" "GERENCIAR PORTAS"    "06" "ATUALIZAR"
+  box_opts "03" "AUTENTICAÇÃO"        "07" "DESINSTALAR"
+  box_opts "04" "USUÁRIOS"            "08" "STATS"
+  box_opts "09" "GERENCIAR SLOWDNS"   "00" "SAIR"
+  box_bot
   echo ""
 }
 
@@ -167,7 +230,7 @@ add_port_flow() {
     update_config --arg m "$custom_msg" '.proxy.response = $m' || true
   fi
   update_config --argjson p "$port" --argjson s "$is_ssl" --argjson ssh "$((10#$custom_ssh_port))" \
-    '.server.ssh_port = $ssh | .proxy.listen = ((.proxy.listen // []) | map(select(.port != $p))) + [{host:"0.0.0.0", port:$p, ssl:$s}]' \
+    '.server.ssh_port = $ssh | .proxy.listen = ((.proxy.listen // []) | map(select(.port != $p))) + [{host:"0.0.0.0", port:$p, ssl:$s, ssh_port:$ssh, buffer_size:32000}]' \
     && { restart_service || true; print_message "SUCCESS" "Porta ${port} (ssl=${is_ssl}) aberta e serviço reiniciado."; }
 }
 
