@@ -19,7 +19,7 @@ DNS_SERVICE_FILE="/etc/systemd/system/openproto-dns.service"
 PAM_SERVICE_FILE="/etc/pam.d/openproto-server"
 LEGACY_SERVICES=("proto-server.service" "dtproto.service" "proxydt.service" "proxy-443.service" "proxy-80.service" "openproto.service" "openproto-dns.service")
 
-COLORS=([INFO]=$'\033[1;36m' [WARN]=$'\033[1;33m' [ERROR]=$'\033[1;31m'
+declare -A COLORS=([INFO]=$'\033[1;36m' [WARN]=$'\033[1;33m' [ERROR]=$'\033[1;31m'
         [SUCCESS]=$'\033[1;32m' [TITLE]=$'\033[1;34m' [PROMPT]=$'\033[1;33m' [RESET]=$'\033[0m')
 print_message() {
   local type="$1"; shift; local prefix="[INFO]"
