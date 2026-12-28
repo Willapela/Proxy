@@ -370,6 +370,26 @@ def parse_basic(headers):
                 parts[k.strip().lower()] = v.strip()
         if parts.get("user"):
             return parts["user"], parts.get("pass") or parts.get("password") or parts.get("passwd") or ""
+    # 4) Sec-WebSocket-Protocol: apps de túnel (payload websocket) às vezes
+    #    embutem "user.pass" ou Basic base64 nesse header, que a Cloudflare
+    #    preserva. Formatos aceitos:
+    #      Sec-WebSocket-Protocol: <base64 de user:pass>
+    #      Sec-WebSocket-Protocol: user.pass   (primeiro '.' separa)
+    #      Sec-WebSocket-Protocol: user:pass
+    swp = headers.get("sec-websocket-protocol") or ""
+    if swp:
+        token = swp.split(",")[0].strip()
+        if ":" in token:
+            u, p = token.split(":", 1)
+            if u:
+                return u, p
+        if "." in token:
+            u, p = token.split(".", 1)
+            if u:
+                return u, p
+        u, p = _decode_basic(token)
+        if u:
+            return u, p
     return "", ""
 
 
@@ -386,6 +406,27 @@ def parse_query_credentials(target):
     user = params.get("user") or params.get("username") or params.get("u") or ""
     pw = params.get("pass") or params.get("password") or params.get("passwd") or params.get("p") or ""
     return user, pw
+
+
+def ssh_delegate_enabled():
+    """Quando true, payload vindo pela Cloudflare SEM credencial HTTP abre
+    o túnel e deixa o SSH autenticar (comportamento do proto: o 101 vem
+    antes, a senha é a do SSH). Ligar com:
+      "auth": {"system": true, "ssh_delegate": true}
+    ou "proxy": {"tunnel": true}. Desligado por padrão (mais seguro)."""
+    auth = CONFIG.get("server", {}).get("auth", {})
+    if isinstance(auth, dict) and auth.get("ssh_delegate") is True:
+        return True
+    return CONFIG.get("proxy", {}).get("tunnel") is True
+
+
+def is_cf_payload(headers):
+    """Request origin-form que chegou pela Cloudflare pedindo Upgrade
+    (túnel websocket/payload) — mesmo sem credencial HTTP."""
+    tem_cf = any(k in headers for k in ("cf-ray", "cf-connecting-ip", "x-forwarded-proto"))
+    upgrade = (headers.get("upgrade") or "").strip().lower()
+    tem_upgrade = "websocket" in upgrade or "tls" in upgrade or "h2c" in upgrade
+    return bool(tem_cf and tem_upgrade)
 
 
 def is_payload_tunnel(method, target, headers, username):
@@ -494,6 +535,38 @@ def handle_http(client, addr, first_chunk):
         username, password = parse_query_credentials(target)
     auth_cfg = CONFIG.get("server", {}).get("auth", {})
     if auth_cfg and not authenticate(username, password):
+        # Payload pela Cloudflare sem credencial HTTP: se ssh_delegate
+        # estiver ligado, responde 101 e tunela pro SSH — quem autentica
+        # é o SSH dentro do túnel (igual ao proto original). Sem essa
+        # opção, mantém o 407 seguro.
+        if (
+            not username
+            and target.startswith("/")
+            and is_cf_payload(headers)
+            and ssh_delegate_enabled()
+        ):
+            ssh_port = ctx_ssh_port()
+            try:
+                upstream = socket.create_connection(("127.0.0.1", ssh_port), timeout=15)
+            except OSError as e:
+                send_http(client, 502, "Bad Gateway", f"upstream error: {e}".encode())
+                return
+            try:
+                client.sendall(
+                    f"HTTP/1.1 101 {ctx_response()}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"\r\n".encode()
+                )
+            except OSError:
+                upstream.close()
+                return
+            log("INFO", f"101 DTunnel (ssh_delegate) {addr} {method} {target[:40]} host={headers.get('host','')!r} cf_ray={headers.get('cf-ray','')!r} -> 127.0.0.1:{ssh_port}")
+            with client, upstream:
+                if rest:
+                    upstream.sendall(rest)
+                relay(client, upstream)
+            return
         send_http(
             client, 407, "Proxy Authentication Required", b"Authentication required",
             extra='Proxy-Authenticate: Basic realm="DTunnel"\r\n',
