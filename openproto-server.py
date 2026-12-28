@@ -81,13 +81,16 @@ def load_config(path):
 
 def save_stats():
     with STATS_LOCK:
-        users = {u: {"online_since": int(time.time())} for u in sorted(ONLINE)}
+        now = int(time.time())
+        users_list = sorted(ONLINE)
+        users = {u: {"online_since": now} for u in users_list}
         data = {
-            "online": len(ONLINE),
+            "online": len(users_list),
             "users": users,
-            "users_online": sorted(ONLINE),
+            "users_online": users_list,
+            "online_users": users_list,
             "total_connections": TOTAL["connections"],
-            "updated_at": int(time.time()),
+            "updated_at": now,
         }
     try:
         os.makedirs(os.path.dirname(STATS_FILE) or ".", exist_ok=True)
@@ -97,6 +100,38 @@ def save_stats():
         os.replace(tmp, STATS_FILE)
     except OSError:
         pass
+
+
+def ssh_online_users():
+    """Usuários com sessão SSH ativa na VPS (via `who`).
+
+    No modo payload/101 o login acontece dentro do SSH, não no HTTP:
+    sem isto o stats fica vazio mesmo com cliente conectado — que era
+    o caso do checkuser não enxergar ninguém no OpenProto.
+    """
+    users = set()
+    try:
+        out = subprocess.run(
+            ["who"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except Exception:
+        return users
+    for line in out.splitlines():
+        parts = line.split()
+        if parts:
+            users.add(parts[0])
+    return users
+
+
+def refresh_stats_with_ssh():
+    """Atualiza ONLINE com os usuários HTTP + sessões SSH ativas."""
+    global ONLINE
+    ssh_users = ssh_online_users()
+    if ssh_users:
+        with ONLINE_LOCK:
+            ONLINE = set(ONLINE) | ssh_users
+    save_stats()
+    return ssh_users
 
 
 # ---------------------------------------------------------------- autenticação
@@ -907,6 +942,18 @@ def main():
         t = threading.Thread(target=serve_listener, args=(spec, ssl_ctx), daemon=True)
         t.start()
         threads.append(t)
+
+    def _stats_loop():
+        # O checkuser lê o stats.json do disco. No túnel payload o usuário
+        # só existe na sessão SSH, então mescla `who` a cada 15s.
+        while True:
+            time.sleep(15)
+            try:
+                refresh_stats_with_ssh()
+            except Exception:
+                pass
+
+    threading.Thread(target=_stats_loop, daemon=True).start()
     log("INFO", "openproto-server pronto (sem token, sem licença)")
     try:
         while True:
