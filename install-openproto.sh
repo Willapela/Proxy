@@ -242,7 +242,8 @@ EOF
 main() {
   clear 2>/dev/null || true
   local title="INSTALADOR DO OPENPROTO SERVER (ABERTO)"
-  local padding=4 inner_width=$(( ${#title} + padding * 2 )) border
+  local padding=4
+  local inner_width=$(( ${#title} + padding * 2 )) border
   printf -v border '%*s' "${inner_width}" ''; border=${border// /═}
   echo -e "${COLORS[TITLE]}╔${border}╗${COLORS[RESET]}"
   echo -e "${COLORS[TITLE]}║${COLORS[SUCCESS]}$(printf '%*s' "${padding}" '')${title}$(printf '%*s' "${padding}" '')${COLORS[RESET]}${COLORS[TITLE]}║${COLORS[RESET]}"
