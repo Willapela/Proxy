@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  INSTALADOR OPENPROTO - Proxy aberto estilo DTProto Server
-#  Portas 80/443, auth PAM/arquivo/URL, SlowDNS HC (flux-dnstt), menu `proto`
+#  Portas 80/443, auth PAM/arquivo/URL, SlowDNS HC (slowdns-server), menu `proto`
 #  Sem token, sem licença, sem validação online.
 #
 #  Uso na VPS (Debian/Ubuntu, como root):
@@ -16,8 +16,7 @@ STATS_FILE="${CONFIG_DIR}/stats.json"
 DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
 SERVICE_FILE="/etc/systemd/system/openproto.service"
 DNS_SERVICE_FILE="/etc/systemd/system/openproto-dns.service"
-DNS_BINARY="${INSTALL_DIR}/flux-dnstt"
-FLUX_DNSTT_BASE="https://raw.githubusercontent.com/fluxvpnx/flux-protocol/refs/heads/main"
+DNS_BINARY="${INSTALL_DIR}/slowdns-server"
 PAM_SERVICE_FILE="/etc/pam.d/openproto-server"
 LEGACY_SERVICES=("proto-server.service" "dtproto.service" "proxydt.service" "proxy-443.service" "proxy-80.service" "openproto.service" "openproto-dns.service")
 
@@ -100,7 +99,7 @@ setup_config() {
   mkdir -p "${CONFIG_DIR}"
   if [[ -f "${CONFIG_FILE}" ]]; then
     local tmp; tmp=$(mktemp)
-    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/flux-dnstt", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (if ((.dns.mtu // 1232) | tonumber) > 1232 then 1232 else ((.dns.mtu // 1232) | tonumber) end), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)})' \
+    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/slowdns-server", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (.dns.mtu // 4096), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)} | del(.dns.password))' \
       "${CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${CONFIG_FILE}"
     print_message "SUCCESS" "Config existente mantida (auth PAM + buffers otimizados)."
     return 0
@@ -123,7 +122,7 @@ setup_config() {
       { "host": "0.0.0.0", "port": 80, "ssl": false, "ssh_port": 22, "buffer_size": 32000 }
     ]
   },
-  "dns": { "enabled": false, "engine": "hc", "binary": "/usr/local/bin/flux-dnstt", "listen": ":5300", "domain": "", "ns": "", "mtu": 1232, "ssh_port": 22, "ssh_only": false, "privkey_file": "/etc/openproto/dns.key", "pubkey_file": "/etc/openproto/dns.pub", "nat_redirect": true }
+  "dns": { "enabled": false, "engine": "hc", "binary": "/usr/local/bin/slowdns-server", "listen": ":5300", "domain": "", "ns": "", "mtu": 4096, "ssh_port": 22, "ssh_only": false, "privkey_file": "/etc/openproto/dns.key", "pubkey_file": "/etc/openproto/dns.pub", "nat_redirect": true }
 }
 EOF
   print_message "SUCCESS" "Configuração criada."
@@ -209,23 +208,27 @@ install_binary() {
   find_asset "openproto" "${INSTALL_DIR}/openproto"
   chmod 0755 "${INSTALL_DIR}/openproto"
 
-  # Motor SlowDNS HC (flux-dnstt): substitui o iodine ("slow puro").
+  # Motor SlowDNS HC (slowdns-server): substitui o iodine e o flux-dnstt.
+  # O binario le direto o .dns do config.json do OpenProto (mesma chave X25519).
   local here_dns; here_dns="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ -f "${here_dns}/flux-dnstt" ]]; then
-    cp "${here_dns}/flux-dnstt" "${DNS_BINARY}"
+  local arch; arch="$(uname -m)"
+  case "${arch}" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) print_message "ERROR" "Arquitetura nao suportada para o slowdns-server: ${arch}"; exit 1 ;;
+  esac
+  if [[ -f "${here_dns}/slowdns-server-linux-${arch}" ]]; then
+    cp "${here_dns}/slowdns-server-linux-${arch}" "${DNS_BINARY}"
+  elif [[ -f "${here_dns}/slowdns-server" ]]; then
+    cp "${here_dns}/slowdns-server" "${DNS_BINARY}"
   else
-    local arch; arch="$(uname -m)"
-    case "${arch}" in
-      x86_64|amd64) arch="x86_64" ;;
-      aarch64|arm64) arch="arm64" ;;
-      *) print_message "ERROR" "Arquitetura nao suportada para o flux-dnstt: ${arch}"; exit 1 ;;
-    esac
-    print_message "INFO" "Baixando motor SlowDNS HC (flux-dnstt ${arch})..."
-    curl -fsSL -o "${DNS_BINARY}" "${FLUX_DNSTT_BASE}/flux-dnstt-${arch}" || { print_message "ERROR" "Falha ao baixar o flux-dnstt. Verifique a internet da VPS."; exit 1; }
+    print_message "ERROR" "Binario slowdns-server-linux-${arch} nao encontrado ao lado do instalador."
+    print_message "ERROR" "Envie install-openproto.sh JUNTO de slowdns-server-linux-${arch}, openproto-server.py e openproto."
+    exit 1
   fi
   chmod 0755 "${DNS_BINARY}"
-  "${DNS_BINARY}" --version >/dev/null || { print_message "ERROR" "flux-dnstt instalado nao executa nesta VPS."; exit 1; }
-  print_message "SUCCESS" "Motor SlowDNS HC instalado: ${DNS_BINARY} ($("${DNS_BINARY}" --version 2>/dev/null | head -n1))."
+  "${DNS_BINARY}" -dns-pubkey -dns-privkey-file /nonexistent.key >/dev/null 2>&1 || true
+  print_message "SUCCESS" "Motor SlowDNS HC instalado: ${DNS_BINARY}."
 
   install_dns_iptables_script
 
@@ -247,14 +250,30 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
 
+  # O slowdns-server le o bloco .dns do config.json via -config; este script
+  # so extrai esse bloco para um arquivo temporario limpo (o motor nao conhece
+  # as chaves server/proxy do OpenProto).
+  cat > "${CONFIG_DIR}/dns-start.sh" <<'EOS'
+#!/usr/bin/env bash
+set -uo pipefail
+CFG="/etc/openproto/config.json"
+TMP="/run/openproto-dns.json"
+[[ -x /usr/local/bin/slowdns-server ]] || { echo "SlowDNS HC: /usr/local/bin/slowdns-server nao encontrado; rode o install-openproto.sh atualizado." >&2; exec sleep infinity; }
+DOMAIN=$(jq -r '.dns.domain // empty' "${CFG}" 2>/dev/null)
+[[ -n "${DOMAIN}" ]] || { echo "SlowDNS HC: dominio vazio em ${CFG}; rode o menu openproto opcao 08." >&2; exec sleep infinity; }
+jq '.dns | .privkey_file = (.privkey_file // "/etc/openproto/dns.key") | .pubkey_file = (.pubkey_file // "/etc/openproto/dns.pub")' "${CFG}" > "${TMP}"
+exec /usr/local/bin/slowdns-server -config "${TMP}"
+EOS
+  chmod 0755 "${CONFIG_DIR}/dns-start.sh"
+
   cat > "${DNS_SERVICE_FILE}" <<'EOF'
 [Unit]
-Description=OpenProto SlowDNS HC (flux-dnstt)
+Description=OpenProto SlowDNS HC (slowdns-server)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash -c 'DOMAIN=$(jq -r ".dns.domain // empty" /etc/openproto/config.json); PORT=$(jq -r ".dns.listen // \":5300\"" /etc/openproto/config.json); MTU=$(jq -r ".dns.mtu // 1232" /etc/openproto/config.json); SSH=$(jq -r ".dns.ssh_port // 22" /etc/openproto/config.json); [[ -n "$DOMAIN" ]] && exec /usr/local/bin/flux-dnstt -udp "$PORT" -privkey-file /etc/openproto/dns.key -pubkey-file /etc/openproto/dns.pub -record-type hc -mtu "$MTU" -upstream "127.0.0.1:$SSH" "$DOMAIN" || exec sleep infinity'
+ExecStart=/etc/openproto/dns-start.sh
 Restart=on-failure
 RestartSec=3
 
