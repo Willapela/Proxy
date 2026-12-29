@@ -354,7 +354,6 @@ main() {
   configure_sysctl
   setup_config
   install_pam_service
-  install_ssh_compat
   install_binary
 
   echo ""
