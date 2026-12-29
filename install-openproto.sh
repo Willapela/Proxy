@@ -17,6 +17,7 @@ DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
 SERVICE_FILE="/etc/systemd/system/openproto.service"
 DNS_SERVICE_FILE="/etc/systemd/system/openproto-dns.service"
 DNS_BINARY="${INSTALL_DIR}/slowdns-server"
+DNS_ALT_BINARY="${INSTALL_DIR}/openproto-slowdns"
 PAM_SERVICE_FILE="/etc/pam.d/openproto-server"
 LEGACY_SERVICES=("proto-server.service" "dtproto.service" "proxydt.service" "proxy-443.service" "proxy-80.service" "openproto.service" "openproto-dns.service")
 
@@ -99,7 +100,7 @@ setup_config() {
   mkdir -p "${CONFIG_DIR}"
   if [[ -f "${CONFIG_FILE}" ]]; then
     local tmp; tmp=$(mktemp)
-    jq '.server.auth = {"system": true, "ssh_delegate": ((if (.server.auth | has("ssh_delegate")) then .server.auth.ssh_delegate else true end) == true)} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/slowdns-server", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (.dns.mtu // 4096), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)} | del(.dns.password))' \
+    jq '.server.auth = {"system": true, "ssh_delegate": ((if (.server.auth | has("ssh_delegate")) then .server.auth.ssh_delegate else true end) == true)} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: (.dns.engine // "hc"), binary: (.dns.binary // "/usr/local/bin/slowdns-server"), privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (.dns.mtu // 4096), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)} | del(.dns.password))' \
       "${CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${CONFIG_FILE}"
     print_message "SUCCESS" "Config existente mantida (auth PAM + buffers otimizados)."
     return 0
@@ -270,6 +271,23 @@ install_binary() {
   "${DNS_BINARY}" -dns-pubkey -dns-privkey-file /nonexistent.key >/dev/null 2>&1 || true
   print_message "SUCCESS" "Motor SlowDNS HC instalado: ${DNS_BINARY}."
 
+  # Opcional: servidor SlowDNS HTTP Custom com CLI independente.
+  # Mantemos slowdns-server como padrão; o menu só seleciona este motor quando pedido.
+  if [[ "${arch}" == "amd64" ]]; then
+    if [[ -f "${here_dns}/slowdns-httpcustom-linux-amd64" ]]; then
+      install -m 0755 "${here_dns}/slowdns-httpcustom-linux-amd64" "${DNS_ALT_BINARY}"
+      print_message "SUCCESS" "Motor SlowDNS HTTP Custom opcional instalado: ${DNS_ALT_BINARY}."
+    elif [[ -n "${OPENPROTO_REPO_URL}" ]] && curl -fsSL --connect-timeout 5 --max-time 60 \
+      -o "${DNS_ALT_BINARY}" "${OPENPROTO_REPO_URL}/slowdns-httpcustom-linux-amd64"; then
+      chmod 0755 "${DNS_ALT_BINARY}"
+      print_message "SUCCESS" "Motor SlowDNS HTTP Custom opcional baixado e instalado."
+    else
+      print_message "WARN" "Binário SlowDNS HTTP Custom opcional ausente; o motor atual permanece disponível."
+    fi
+  else
+    print_message "WARN" "O pacote SlowDNS HTTP Custom recebido só contém amd64; motor atual mantido em ${arch}."
+  fi
+
   install_dns_iptables_script
 
   cat > "${SERVICE_FILE}" <<EOF
@@ -290,17 +308,26 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
 
-  # O slowdns-server le o bloco .dns do config.json via -config; este script
-  # so extrai esse bloco para um arquivo temporario limpo (o motor nao conhece
-  # as chaves server/proxy do OpenProto).
+  # O wrapper preserva o motor HC atual e também sabe iniciar o motor HTTP Custom
+  # pelos argumentos documentados no pacote recebido.
   cat > "${CONFIG_DIR}/dns-start.sh" <<'EOS'
 #!/usr/bin/env bash
 set -uo pipefail
 CFG="/etc/openproto/config.json"
 TMP="/run/openproto-dns.json"
-[[ -x /usr/local/bin/slowdns-server ]] || { echo "SlowDNS HC: /usr/local/bin/slowdns-server nao encontrado; rode o install-openproto.sh atualizado." >&2; exec sleep infinity; }
 DOMAIN=$(jq -r '.dns.domain // empty' "${CFG}" 2>/dev/null)
 [[ -n "${DOMAIN}" ]] || { echo "SlowDNS HC: dominio vazio em ${CFG}; rode o menu openproto opcao 08." >&2; exec sleep infinity; }
+ENGINE=$(jq -r '.dns.engine // "hc"' "${CFG}" 2>/dev/null)
+if [[ "${ENGINE}" == "httpcustom" ]]; then
+  BIN="/usr/local/bin/openproto-slowdns"
+  LISTEN=$(jq -r '.dns.listen // ":5300"' "${CFG}")
+  KEY=$(jq -r '.dns.privkey_file // "/etc/openproto/slowdns.key"' "${CFG}")
+  SSH_PORT=$(jq -r '.dns.ssh_port // 22' "${CFG}")
+  [[ -x "${BIN}" ]] || { echo "SlowDNS HTTP Custom: ${BIN} nao encontrado; reinstale com o pacote opcional." >&2; exec sleep infinity; }
+  [[ "${SSH_PORT}" =~ ^[0-9]+$ ]] || { echo "SlowDNS HTTP Custom: porta SSH invalida." >&2; exit 1; }
+  exec "${BIN}" -udp "${LISTEN}" -privkey-file "${KEY}" "${DOMAIN}" "127.0.0.1:${SSH_PORT}"
+fi
+[[ -x /usr/local/bin/slowdns-server ]] || { echo "SlowDNS HC: /usr/local/bin/slowdns-server nao encontrado; rode o install-openproto.sh atualizado." >&2; exec sleep infinity; }
 jq '.dns | .privkey_file = (.privkey_file // "/etc/openproto/dns.key") | .pubkey_file = (.pubkey_file // "/etc/openproto/dns.pub")' "${CFG}" > "${TMP}"
 exec /usr/local/bin/slowdns-server -config "${TMP}"
 EOS
@@ -308,7 +335,7 @@ EOS
 
   cat > "${DNS_SERVICE_FILE}" <<'EOF'
 [Unit]
-Description=OpenProto SlowDNS HC (slowdns-server)
+Description=OpenProto SlowDNS (HC ou HTTP Custom)
 After=network.target
 
 [Service]
@@ -333,7 +360,7 @@ EOF
     systemctl enable openproto-dns.service >/dev/null 2>&1 || true
     systemctl restart openproto-dns.service 2>/dev/null && print_message "SUCCESS" "SlowDNS HC (openproto-dns.service) iniciado." || print_message "WARN" "SlowDNS HC nao subiu. Cheque: journalctl -u openproto-dns.service -e"
   fi
-  echo "1.0.0" > "${CONFIG_DIR}/VERSION"
+  echo "1.1.0" > "${CONFIG_DIR}/VERSION"
 }
 
 main() {
@@ -359,6 +386,6 @@ main() {
   echo ""
   print_message "SUCCESS" "Instalação concluída! Gerencie com o comando: openproto"
   print_message "INFO" "Crie usuários Linux para o modo PAM: menu Usuários (04) ou: useradd -m -s /usr/sbin/nologin <user> && passwd <user>"
-  print_message "INFO" "SlowDNS HC: menu 08 (precisa de subdominio delegado no seu DNS; iodine removido)."
+  print_message "INFO" "SlowDNS: menu 08 (motor HC atual ou HTTP Custom opcional; requer DNS delegado)."
 }
 main "$@"
