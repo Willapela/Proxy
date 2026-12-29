@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 #  INSTALADOR OPENPROTO - Proxy aberto estilo DTProto Server
-#  Portas 80/443, auth PAM/arquivo/URL, SlowDNS (iodine), menu `proto`
+#  Portas 80/443, auth PAM/arquivo/URL, SlowDNS HC (flux-dnstt), menu `proto`
 #  Sem token, sem licença, sem validação online.
 #
 #  Uso na VPS (Debian/Ubuntu, como root):
@@ -16,6 +16,8 @@ STATS_FILE="${CONFIG_DIR}/stats.json"
 DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
 SERVICE_FILE="/etc/systemd/system/openproto.service"
 DNS_SERVICE_FILE="/etc/systemd/system/openproto-dns.service"
+DNS_BINARY="${INSTALL_DIR}/flux-dnstt"
+FLUX_DNSTT_BASE="https://raw.githubusercontent.com/fluxvpnx/flux-protocol/refs/heads/main"
 PAM_SERVICE_FILE="/etc/pam.d/openproto-server"
 LEGACY_SERVICES=("proto-server.service" "dtproto.service" "proxydt.service" "proxy-443.service" "proxy-80.service" "openproto.service" "openproto-dns.service")
 
@@ -35,13 +37,13 @@ ensure_dependencies() {
   if command -v apt-get >/dev/null 2>&1; then
     # Sem esconder a saída: se o apt falhar, o erro real aparece no terminal.
     apt-get update || { print_message "ERROR" "apt-get update falhou. Confira a conexão/DNS da VPS."; exit 1; }
-    if ! apt-get install -y curl jq iptables python3 libpam0g libpam-modules openssl iodine; then
+    if ! apt-get install -y curl jq iptables python3 libpam0g libpam-modules openssl; then
       print_message "WARN" "Falha na instalação completa; tentando só o essencial (curl jq python3 libpam)..."
       apt-get install -y curl jq python3 libpam0g libpam-modules || \
         { print_message "ERROR" "Não foi possível instalar as dependências. Veja o erro do apt acima."; exit 1; }
     fi
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q curl jq iptables pam openssl iodine >/dev/null
+    dnf install -y -q curl jq iptables pam openssl >/dev/null
   else
     print_message "ERROR" "Distribuição não suportada (use Debian/Ubuntu)."; exit 1
   fi
@@ -70,6 +72,7 @@ cleanup_legacy_installations() {
   systemctl daemon-reload 2>/dev/null || true
   pkill -9 -f "proto-server" 2>/dev/null || true
   pkill -9 -f "proxy-server" 2>/dev/null || true
+  pkill -9 -f "iodined" 2>/dev/null || true
   print_message "SUCCESS" "Limpeza prévia concluída."
 }
 
@@ -97,7 +100,7 @@ setup_config() {
   mkdir -p "${CONFIG_DIR}"
   if [[ -f "${CONFIG_FILE}" ]]; then
     local tmp; tmp=$(mktemp)
-    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel")' \
+    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/flux-dnstt", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (if ((.dns.mtu // 1232) | tonumber) > 1232 then 1232 else ((.dns.mtu // 1232) | tonumber) end), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)})' \
       "${CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${CONFIG_FILE}"
     print_message "SUCCESS" "Config existente mantida (auth PAM + buffers otimizados)."
     return 0
@@ -120,7 +123,7 @@ setup_config() {
       { "host": "0.0.0.0", "port": 80, "ssl": false, "ssh_port": 22, "buffer_size": 32000 }
     ]
   },
-  "dns": { "enabled": false, "listen": ":5300", "domain": "", "password": "openproto", "nat_redirect": true }
+  "dns": { "enabled": false, "engine": "hc", "binary": "/usr/local/bin/flux-dnstt", "listen": ":5300", "domain": "", "ns": "", "mtu": 1232, "ssh_port": 22, "ssh_only": false, "privkey_file": "/etc/openproto/dns.key", "pubkey_file": "/etc/openproto/dns.pub", "nat_redirect": true }
 }
 EOF
   print_message "SUCCESS" "Configuração criada."
@@ -206,6 +209,24 @@ install_binary() {
   find_asset "openproto" "${INSTALL_DIR}/openproto"
   chmod 0755 "${INSTALL_DIR}/openproto"
 
+  # Motor SlowDNS HC (flux-dnstt): substitui o iodine ("slow puro").
+  local here_dns; here_dns="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "${here_dns}/flux-dnstt" ]]; then
+    cp "${here_dns}/flux-dnstt" "${DNS_BINARY}"
+  else
+    local arch; arch="$(uname -m)"
+    case "${arch}" in
+      x86_64|amd64) arch="x86_64" ;;
+      aarch64|arm64) arch="arm64" ;;
+      *) print_message "ERROR" "Arquitetura nao suportada para o flux-dnstt: ${arch}"; exit 1 ;;
+    esac
+    print_message "INFO" "Baixando motor SlowDNS HC (flux-dnstt ${arch})..."
+    curl -fsSL -o "${DNS_BINARY}" "${FLUX_DNSTT_BASE}/flux-dnstt-${arch}" || { print_message "ERROR" "Falha ao baixar o flux-dnstt. Verifique a internet da VPS."; exit 1; }
+  fi
+  chmod 0755 "${DNS_BINARY}"
+  "${DNS_BINARY}" --version >/dev/null || { print_message "ERROR" "flux-dnstt instalado nao executa nesta VPS."; exit 1; }
+  print_message "SUCCESS" "Motor SlowDNS HC instalado: ${DNS_BINARY} ($("${DNS_BINARY}" --version 2>/dev/null | head -n1))."
+
   install_dns_iptables_script
 
   cat > "${SERVICE_FILE}" <<EOF
@@ -228,12 +249,12 @@ EOF
 
   cat > "${DNS_SERVICE_FILE}" <<'EOF'
 [Unit]
-Description=OpenProto SlowDNS (iodine)
+Description=OpenProto SlowDNS HC (flux-dnstt)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash -c 'DOMAIN=$(jq -r ".dns.domain // empty" /etc/openproto/config.json); PORT=$(jq -r ".dns.listen // \":5300\" | tostring | split(\":\") | last" /etc/openproto/config.json); PW=$(jq -r ".dns.password // \"openproto\"" /etc/openproto/config.json); [[ -n "$DOMAIN" ]] && exec iodined -f -c -P "$PW" -n "$DOMAIN" -p "$PORT" || exec sleep infinity'
+ExecStart=/bin/bash -c 'DOMAIN=$(jq -r ".dns.domain // empty" /etc/openproto/config.json); PORT=$(jq -r ".dns.listen // \":5300\"" /etc/openproto/config.json); MTU=$(jq -r ".dns.mtu // 1232" /etc/openproto/config.json); SSH=$(jq -r ".dns.ssh_port // 22" /etc/openproto/config.json); [[ -n "$DOMAIN" ]] && exec /usr/local/bin/flux-dnstt -udp "$PORT" -privkey-file /etc/openproto/dns.key -pubkey-file /etc/openproto/dns.pub -record-type hc -mtu "$MTU" -upstream "127.0.0.1:$SSH" "$DOMAIN" || exec sleep infinity'
 Restart=on-failure
 RestartSec=3
 
@@ -248,6 +269,10 @@ EOF
     print_message "SUCCESS" "Serviço openproto.service iniciado (portas 80/443)."
   else
     print_message "WARN" "O serviço não iniciou. Rode openproto ou cheque: journalctl -u openproto.service -e"
+  fi
+  if [[ "$(jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null)" == "true" ]]; then
+    systemctl enable openproto-dns.service >/dev/null 2>&1 || true
+    systemctl restart openproto-dns.service 2>/dev/null && print_message "SUCCESS" "SlowDNS HC (openproto-dns.service) iniciado." || print_message "WARN" "SlowDNS HC nao subiu. Cheque: journalctl -u openproto-dns.service -e"
   fi
   echo "1.0.0" > "${CONFIG_DIR}/VERSION"
 }
@@ -275,6 +300,6 @@ main() {
   echo ""
   print_message "SUCCESS" "Instalação concluída! Gerencie com o comando: openproto"
   print_message "INFO" "Crie usuários Linux para o modo PAM: menu Usuários (04) ou: useradd -m -s /usr/sbin/nologin <user> && passwd <user>"
-  print_message "INFO" "SlowDNS: menu 05 (precisa de subdomínio delegado no seu DNS)."
+  print_message "INFO" "SlowDNS HC: menu 08 (precisa de subdominio delegado no seu DNS; iodine removido)."
 }
 main "$@"
