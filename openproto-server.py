@@ -37,6 +37,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import struct
 import threading
 import time
 import urllib.request
@@ -65,6 +66,128 @@ def ctx_response():
 
 def ctx_ssh_port():
     return int(getattr(_CTX, "ssh_port", None) or SSH_PORT)
+
+
+# --------------------------------------------------------------- SlowDNS keys
+# O proto usa HC SlowDNS com par X25519 em hex (64 chars):
+#   dns.key = privada hex, dns.pub = pública hex derivada.
+# Aqui a derivação é X25519(base=9) pura, sem depender de cryptography.
+_X25519_P = 2**255 - 19
+_X25519_A24 = 121665
+
+
+def _x25519_clamp(raw32):
+    b = bytearray(raw32)
+    b[0] &= 248
+    b[31] &= 127
+    b[31] |= 64
+    return int.from_bytes(bytes(b), "little")
+
+
+def _x25519_pubkey_from_priv(priv_raw):
+    k = _x25519_clamp(priv_raw)
+    # RFC 7748: x1 = u (base point = 9), nunca muda no loop.
+    x1 = 9
+    x2, z2, x3, z3, swap = 1, 0, 9, 1, 0
+    p = _X25519_P
+    for t in reversed(range(255)):
+        bit = (k >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3 = x3, x2
+            z2, z3 = z3, z2
+        swap = bit
+        a = (x2 + z2) % p
+        aa = (a * a) % p
+        b = (x2 - z2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x3 + z3) % p
+        d = (x3 - z3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x3 = ((da + cb) ** 2) % p
+        z3 = (x1 * ((da - cb) ** 2)) % p
+        x2 = (aa * bb) % p
+        z2 = (e * (aa + _X25519_A24 * e)) % p
+    if swap:
+        x2, x3 = x3, x2
+        z2, z3 = z3, z2
+    out = (x2 * pow(z2, p - 2, p)) % p
+    return out.to_bytes(32, "little")
+
+
+def _normalize_hex_key(text):
+    t = "".join(str(text or "").split()).lower()
+    if t.startswith("0x"):
+        t = t[2:]
+    return t
+
+
+def dns_pubkey_hex(priv_hex):
+    t = _normalize_hex_key(priv_hex)
+    if len(t) != 64:
+        raise ValueError("chave privada deve ter 64 caracteres hex (32 bytes)")
+    raw = bytes.fromhex(t)
+    return _x25519_pubkey_from_priv(raw).hex()
+
+
+def _read_key_file(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return _normalize_hex_key(f.read())
+
+
+def _write_key_file(path, hexval, mode):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, (hexval + "\n").encode())
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def dns_gen_key(priv_file, pub_file):
+    priv = os.urandom(32)
+    # Mesmo clamp da RFC 7748 na hora de derivar; o arquivo guarda os
+    # 32 bytes gerados (hex), como o proto faz.
+    priv_hex = priv.hex()
+    pub_hex = dns_pubkey_hex(priv_hex)
+    _write_key_file(priv_file, priv_hex, 0o600)
+    if pub_file:
+        _write_key_file(pub_file, pub_hex, 0o644)
+    return priv_hex, pub_hex
+
+
+def dns_resolve_priv_hex(args):
+    if getattr(args, "dns_privkey", None):
+        return _normalize_hex_key(args.dns_privkey)
+    priv_file = getattr(args, "dns_privkey_file", None) or "/etc/openproto/dns.key"
+    return _read_key_file(priv_file)
+
+
+def ensure_dns_keypair_files(priv_file, pub_file):
+    """Gera o par se faltar; deriva a pública se só a privada existir.
+    Nunca sobrescreve uma privada existente (igual ao menu do proto)."""
+    if not priv_file:
+        return None
+    if not os.path.isfile(priv_file):
+        return dns_gen_key(priv_file, pub_file)
+    priv_hex = _read_key_file(priv_file)
+    pub_hex = dns_pubkey_hex(priv_hex)
+    try:
+        os.chmod(priv_file, 0o600)
+    except OSError:
+        pass
+    if pub_file:
+        cur = _read_key_file(pub_file) if os.path.isfile(pub_file) else ""
+        if cur != pub_hex:
+            _write_key_file(pub_file, pub_hex, 0o644)
+    return priv_hex, pub_hex
 
 
 def log(level, msg):
@@ -104,31 +227,104 @@ def save_stats():
             "total_connections": TOTAL["connections"],
             "updated_at": now,
         }
+        # Compatibilidade com o formato do proto original: o menu/checkuser
+        # dele conta online com `length` do objeto stats inteiro
+        # (jq 'if type == "object" then length else 0 end'), ou seja o
+        # arquivo é {usuario: {...}, ...}. Gravamos esse objeto como
+        # arquivo principal e mantemos os campos acima em stats_full.json
+        # + dentro de cada usuário, pra quem lê .online continuar vendo.
+        proto_data = {u: {"online_since": since[u]} for u in users_list}
     try:
         os.makedirs(os.path.dirname(STATS_FILE) or ".", exist_ok=True)
         tmp = STATS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(proto_data, f, indent=2)
         os.replace(tmp, STATS_FILE)
+        full_path = os.path.join(os.path.dirname(STATS_FILE) or ".", "stats_full.json")
+        with open(full_path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(full_path + ".tmp", full_path)
     except OSError:
         pass
 
 
-def ssh_online_users():
-    """Usuários com sessão SSH ativa na VPS (via `who`).
+def _ssh_users_from_session_dir():
+    """Usuários das sessões sshd autenticadas em /run/sshd/session.
 
-    No modo payload/101 o login acontece dentro do SSH, não no HTTP:
-    sem isto o stats fica vazio mesmo com cliente conectado — que era
-    o caso do checkuser não enxergar ninguém no OpenProto.
+    É assim que SSHPlus/checkuser enxergam o cliente: o túnel SSH do APK
+    não abre shell/pty, então NÃO aparece no `who` (só utmp com pts),
+    mas o sshd cria o arquivo da sessão autenticada. Formato típico:
+    /run/sshd/session/<pid>-<usuario>-<data> ou conteudo com USER=.
+    Retorna set() se o dir nao existir (fallback pros outros metodos).
     """
-    """Retorna None se o `who` falhar (mantém o estado anterior)."""
+    users = set()
+    base = "/run/sshd/session"
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return users
+    for name in names:
+        path = os.path.join(base, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("USER="):
+                        u = line[5:].strip()
+                        if u:
+                            users.add(u)
+                        break
+        except OSError:
+            continue
+    return users
+
+
+def _ssh_users_from_ps():
+    """Mesma regra do checkuser (count_sessions): so conta sessao real.
+
+    Aceita:  "sshd: usuario" (exato, sem @) e "sshd: usuario@pts/N|notty"
+    Ignora:  listener "/usr/sbin/sshd -D", "[priv]"/"[net]" (auxiliares),
+             "unknown" (pre-auth) e o dono root da sessao.
+    """
+    users = set()
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "user=,args="], capture_output=True, text=True, timeout=5
+        ).stdout
+    except Exception:
+        return users
+    for line in out.splitlines():
+        if "sshd:" not in line or "/usr/sbin/sshd" in line:
+            continue
+        rest = line.split("sshd:", 1)[1].strip()
+        # pega o primeiro token: "ldk22", "ldk22@notty", "ldk22@pts/0",
+        # "ldk22 [priv]", "unknown [priv]"...
+        token = rest.split()[0] if rest else ""
+        if not token or token in ("[priv]", "[net]", "unknown"):
+            continue
+        if token.startswith("["):
+            continue
+        user = token.split("@", 1)[0]
+        # Auxiliar tem o token seguinte [priv]/[net]: "sshd: ldk22 [priv]"
+        after = rest[len(token):].strip()
+        if after.startswith("[priv]") or after.startswith("[net]"):
+            continue
+        if user and user not in ("root", "unknown", "sshd"):
+            users.add(user)
+    return users
+
+
+def _ssh_users_from_who():
+    """Fallback antigo via utmp/`who` (so enxerga sessao com shell/pty)."""
     users = set()
     try:
         out = subprocess.run(
             ["who"], capture_output=True, text=True, timeout=5
         ).stdout
     except Exception:
-        return None
+        return users
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 2:
@@ -141,12 +337,40 @@ def ssh_online_users():
             if tok.startswith("(") and tok.endswith(")"):
                 host = tok[1:-1]
                 break
-        # O túnel do OpenProto chega no SSH como 127.0.0.1. SSH direto
-        # (sua sessão admin na VPS) vem do IP externo e não deve contar
-        # como usuário online do proxy/checkuser.
+        # Tunel do OpenProto chega no SSH como 127.0.0.1; SSH direto
+        # (admin) vem do IP externo e nao deve contar pro checkuser.
         if host and host not in ("127.0.0.1", "::1", "localhost"):
             continue
-        users.add(user)
+        if user != "root":
+            users.add(user)
+    return users
+
+
+def ssh_online_users():
+    """Usuários SSH ativos (sem depender do `who`).
+
+    No modo payload/101 o login acontece dentro do SSH, nao no HTTP.
+    O cliente do APK abre tunel SSH sem shell, entao o `who` (utmp)
+    nao lista ele — so aparece a sessao admin. Por isso lemos as
+    sessoes autenticadas do sshd (/run/sshd/session + processos sshd:),
+    que e como SSHPlus/checkuser enxergam o online.
+    Retorna None so se TODAS as fontes falharem (mantem estado anterior).
+    """
+    users = set()
+    ok = False
+    for fn in (_ssh_users_from_session_dir, _ssh_users_from_ps, _ssh_users_from_who):
+        try:
+            got = fn()
+            ok = True
+            users |= set(got or set())
+        except Exception:
+            continue
+    if not ok:
+        return None
+    # Admin direto nao conta como online do proxy/checkuser.
+    users.discard("root")
+    users.discard("unknown")
+    users.discard("/usr/sbin/sshd")
     return users
 
 
@@ -522,6 +746,119 @@ def is_payload_tunnel(method, target, headers, username):
 
 
 # --------------------------------------------------------------------- relay
+BHTTP_MAX = 32768
+
+def is_bhttp_request(headers, rest=b""):
+    """Detecta cliente BHTTP do DTunnel pelos headers do handshake ou
+    pelos primeiros bytes binários (frame [len BE u32][payload])."""
+    for k in ("x-bhttp", "x-bhttp-mode", "x-transport", "x-connection-mode"):
+        v = (headers.get(k) or "").strip().lower()
+        if "bhttp" in v:
+            return True
+    ua = (headers.get("user-agent") or "").strip().lower()
+    if "bhttp" in ua:
+        return True
+    upgrade = (headers.get("upgrade") or "").strip().lower()
+    conn = (headers.get("connection") or "").strip().lower()
+    if "websocket" in upgrade or "websocket" in conn:
+        return True
+    if rest and len(rest) >= 4:
+        ln = struct.unpack(">I", rest[:4])[0]
+        if 0 < ln <= 1048576:
+            return True
+    return False
+
+def _bhttp_framed_send(client, data):
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        chunk = view[off:off+BHTTP_MAX]
+        client.sendall(struct.pack(">I", len(chunk)) + bytes(chunk))
+        off += len(chunk)
+
+def relay_bhttp(client, upstream, rest=b""):
+    # Cliente -> SSH: lê frames [len BE u32][payload], entrega cru ao SSH.
+    # A primeira leitura pode trazer bytes crus do handshake/probe:
+    # se não couber o framing, encaminha como está.
+    def up_pump():
+        buf = rest or b""
+        try:
+            framed = True
+            # Aguarda o primeiro frame do cliente (probe do Path Probe)
+            # sem bloquear para sempre: se nada chegar, segue em modo cru.
+            try:
+                client.settimeout(3)
+                while len(buf) < 4:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+            except (socket.timeout, TimeoutError):
+                framed = False
+            finally:
+                try:
+                    client.settimeout(None)
+                except OSError:
+                    pass
+            if framed and len(buf) >= 4:
+                ln = struct.unpack(">I", buf[:4])[0]
+                if ln == 0 or ln > 1048576:
+                    framed = False
+            while True:
+                if not framed:
+                    if buf:
+                        upstream.sendall(buf)
+                        buf = b""
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        return
+                    upstream.sendall(chunk)
+                    continue
+                while len(buf) < 4:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                ln = struct.unpack(">I", buf[:4])[0]
+                if ln == 0 or ln > 1048576:
+                    upstream.sendall(buf)
+                    buf = b""
+                    framed = False
+                    continue
+                while len(buf) < 4 + ln:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        return
+                    buf += chunk
+                upstream.sendall(buf[4:4+ln])
+                buf = buf[4+ln:]
+        except OSError:
+            pass
+        finally:
+            try:
+                upstream.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    # SSH -> cliente: enquadra cada leitura como frame BHTTP.
+    def down_pump():
+        try:
+            while True:
+                data = upstream.recv(32768)
+                if not data:
+                    break
+                _bhttp_framed_send(client, data)
+        except OSError:
+            pass
+        finally:
+            try:
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    t = threading.Thread(target=up_pump, daemon=True)
+    t.start()
+    down_pump()
+    t.join(timeout=2)
+
 def relay(client, upstream):
     def pump(src, dst):
         try:
@@ -570,7 +907,10 @@ def handle_raw(client, addr):
         client.close()
         return
     with client, upstream:
-        relay(client, upstream)
+        # Cliente silencioso pode ser probe BHTTP esperando o banner
+        # enquadrado: relay_bhttp enquadra a resposta do SSH e, se o
+        # cliente não mandar frame em 3s, cai para o modo cru.
+        relay_bhttp(client, upstream)
 
 
 def handle_http(client, addr, first_chunk):
@@ -633,9 +973,7 @@ def handle_http(client, addr, first_chunk):
                 return
             log("INFO", f"101 DTunnel (ssh_delegate) {addr} {method} {target[:40]} host={headers.get('host','')!r} cf_ray={headers.get('cf-ray','')!r} -> 127.0.0.1:{ssh_port}")
             with client, upstream:
-                if rest:
-                    upstream.sendall(rest)
-                relay(client, upstream)
+                relay_bhttp(client, upstream, rest)
             return
         send_http(
             client, 407, "Proxy Authentication Required", b"Authentication required",
@@ -673,9 +1011,12 @@ def handle_http(client, addr, first_chunk):
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             log("INFO", f"CONNECT {username or '-'} {addr} -> {host}:{port}")
             with client, upstream:
-                if rest:
-                    upstream.sendall(rest)
-                relay(client, upstream)
+                if is_bhttp_request(headers, rest):
+                    relay_bhttp(client, upstream, rest)
+                else:
+                    if rest:
+                        upstream.sendall(rest)
+                    relay(client, upstream)
             return
 
         # Proxy HTTP absoluto: GET http://host/path
@@ -706,9 +1047,7 @@ def handle_http(client, addr, first_chunk):
                     return
                 log("INFO", f"101 DTunnel {username or '-'} {addr} {method} {target[:80]} -> 127.0.0.1:{ssh_port}")
                 with client, upstream:
-                    if rest:
-                        upstream.sendall(rest)
-                    relay(client, upstream)
+                    relay_bhttp(client, upstream, rest)
                 return
             host = m.group(1)
             port = int(m.group(2) or (443 if target.startswith("https") else 80))
@@ -748,17 +1087,23 @@ def handle_http(client, addr, first_chunk):
                 send_http(client, 502, "Bad Gateway", f"upstream error: {e}".encode())
                 return
             try:
-                client.sendall(
-                    f"HTTP/1.1 200 OK\r\nServer: {ctx_response()}\r\n\r\n".encode()
-                )
+                if is_bhttp_request(headers, rest):
+                    client.sendall(
+                        f"HTTP/1.1 101 {ctx_response()}\r\n"
+                        f"Upgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\n"
+                        f"\r\n".encode()
+                    )
+                else:
+                    client.sendall(
+                        f"HTTP/1.1 200 OK\r\nServer: {ctx_response()}\r\n\r\n".encode()
+                    )
             except OSError:
                 upstream.close()
                 return
             log("INFO", f"payload tunnel {username or '-'} {addr} -> 127.0.0.1:{ssh_port}")
             with client, upstream:
-                if rest:
-                    upstream.sendall(rest)
-                relay(client, upstream)
+                relay_bhttp(client, upstream, rest)
             return
         body = f"{ctx_response()}\r\nopenproto-server (proxy aberto, sem token)\r\n".encode()
         send_http(client, 200, "OK", body)
@@ -802,6 +1147,18 @@ def handle_client(client, addr, use_ssl, ssl_ctx):
             handle_http(client, addr, first)
         else:
             # raw: devolve os bytes já lidos para o upstream SSH
+            # BHTTP direto: primeiros 4 bytes = length BE plausível do frame do cliente
+            if len(first) >= 4:
+                ln0 = struct.unpack(">I", first[:4])[0]
+                if 0 < ln0 <= 32768 and len(first) >= 4:
+                    try:
+                        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        probe.connect(("127.0.0.1", ctx_ssh_port()))
+                        with client, probe:
+                            relay_bhttp(client, probe, first)
+                        return
+                    except OSError:
+                        pass
             try:
                 probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 probe.connect(("127.0.0.1", ctx_ssh_port()))
@@ -901,8 +1258,8 @@ def main():
     ap.add_argument("--dns-mtu", type=int, default=None)
     ap.add_argument("--dns-ssh-port", type=int, default=None)
     ap.add_argument("--dns-ssh-only", action="store_true")
-    ap.add_argument("--dns-gen-key", action="store_true", help="compat: gera par X25519 do SlowDNS")
-    ap.add_argument("--dns-pubkey", action="store_true", help="compat: imprime chave pública do SlowDNS")
+    ap.add_argument("--dns-gen-key", action="store_true", help="gera par X25519 do SlowDNS e sai")
+    ap.add_argument("--dns-pubkey", action="store_true", help="imprime a pública X25519 da privada e sai")
     ap.add_argument("--dns-sniff-timeout-ms", type=int, default=None)
     args = ap.parse_args()
 
@@ -913,8 +1270,23 @@ def main():
         print("token validation disabled (open server)")
         return 0
     if args.dns_gen_key or args.dns_pubkey:
-        print("SlowDNS neste servidor aberto usa iodine (menu openproto > 09).")
-        print("Nenhuma chave X25519 gerada/impressa por este binário.")
+        # Compatível com o proto: privada em /etc/openproto/dns.key
+        # (ou --dns-privkey-file), pública em dns.pub (ou --dns-pubkey-file).
+        priv_file = args.dns_privkey_file or "/etc/openproto/dns.key"
+        pub_file = args.dns_pubkey_file or "/etc/openproto/dns.pub"
+        try:
+            if args.dns_gen_key:
+                priv_hex, pub_hex = dns_gen_key(priv_file, pub_file)
+                print(pub_hex)
+            else:
+                priv_hex = dns_resolve_priv_hex(args)
+                pub_hex = dns_pubkey_hex(priv_hex)
+                print(pub_hex)
+                if args.dns_pubkey_file:
+                    _write_key_file(args.dns_pubkey_file, pub_hex, 0o644)
+        except Exception as e:
+            print(f"erro ao gerar/derivar chave SlowDNS: {e}", file=sys.stderr)
+            return 1
         return 0
 
     load_config(args.config)
@@ -934,7 +1306,7 @@ def main():
     if args.cert:
         proxy_cfg_cli["cert"] = args.cert
     if args.auth_system:
-        server_cfg["auth"] = {"system": True}
+        server_cfg["auth"] = {"system": True, "ssh_delegate": True}
     elif args.auth_file:
         server_cfg["auth"] = {"file": args.auth_file}
     elif args.auth_url:
@@ -955,6 +1327,15 @@ def main():
         proxy_cfg_cli["listen"] = (proxy_cfg_cli.get("listen") or []) + extra
     if args.proxy:
         proxy_cfg_cli["enabled"] = True
+    # SlowDNS ligado: garante dns.key/dns.pub (pública derivada da privada)
+    dns_cfg = CONFIG.get("dns", {}) or {}
+    if dns_cfg.get("enabled"):
+        _privf = args.dns_privkey_file or dns_cfg.get("privkey_file") or "/etc/openproto/dns.key"
+        _pubf = args.dns_pubkey_file or dns_cfg.get("pubkey_file") or "/etc/openproto/dns.pub"
+        try:
+            ensure_dns_keypair_files(_privf, _pubf)
+        except Exception as e:
+            log("WARN", f"nao foi possivel gerar/derivar chave SlowDNS: {e}")
     save_stats()
 
     proxy_cfg = CONFIG.get("proxy", {})
