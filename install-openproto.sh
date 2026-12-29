@@ -99,7 +99,7 @@ setup_config() {
   mkdir -p "${CONFIG_DIR}"
   if [[ -f "${CONFIG_FILE}" ]]; then
     local tmp; tmp=$(mktemp)
-    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/slowdns-server", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (.dns.mtu // 4096), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)} | del(.dns.password))' \
+    jq '.server.auth = {"system": true, "ssh_delegate": ((if (.server.auth | has("ssh_delegate")) then .server.auth.ssh_delegate else true end) == true)} | .server.tun.buffer_size = 65536 | .proxy.response = (.proxy.response // "DTunnel") | .dns = ((.dns // {}) + {engine: "hc", binary: "/usr/local/bin/slowdns-server", privkey_file: (.dns.privkey_file // "/etc/openproto/dns.key"), pubkey_file: (.dns.pubkey_file // "/etc/openproto/dns.pub"), mtu: (.dns.mtu // 4096), ssh_port: (.dns.ssh_port // 22), nat_redirect: (.dns.nat_redirect // true)} | del(.dns.password))' \
       "${CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${CONFIG_FILE}"
     print_message "SUCCESS" "Config existente mantida (auth PAM + buffers otimizados)."
     return 0
@@ -111,7 +111,7 @@ setup_config() {
     "virtual_subnet_cidr": "10.10.0.0/16",
     "stats_file": "${STATS_FILE}",
     "ssh_port": 22,
-    "auth": { "system": true },
+    "auth": { "system": true, "ssh_delegate": true },
     "tun": { "name": "tun0", "buffer_size": 65536 }
   },
   "proxy": {
