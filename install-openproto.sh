@@ -128,6 +128,46 @@ EOF
   print_message "SUCCESS" "Configuração criada."
 }
 
+
+install_ssh_compat() {
+  print_message "INFO" "Configurando compatibilidade SSH (JSch antigo do APK)..."
+  local dropdir="/etc/ssh/sshd_config.d"
+  local target="${dropdir}/99-openproto-compat.conf"
+  mkdir -p "${dropdir}" 2>/dev/null || { print_message "WARN" "Sem /etc/ssh/sshd_config.d; pulando compat SSH."; return 0; }
+  # Garante que o sshd_config principal inclui os drop-ins (padrao da maioria das distros)
+  if [[ -f /etc/ssh/sshd_config ]] && ! grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config 2>/dev/null; then
+    printf '\nInclude /etc/ssh/sshd_config.d/*.conf\n' >> /etc/ssh/sshd_config 2>/dev/null || true
+  fi
+  local bak=""
+  if [[ -f "${target}" ]]; then
+    bak="${target}.bak.$(date +%s)"
+    cp -a "${target}" "${bak}" 2>/dev/null || bak=""
+  fi
+  cat > "${target}" <<'EOF'
+# Compatibilidade restaurada - OpenProto / JSch antigo do APK
+# NOTA: PubkeyAcceptedKeyTypes e o nome legado aceito por OpenSSH antigo.
+# NAO usar PubkeyAcceptedAlgorithms aqui (nome novo derruba o sshd -t em versoes antigas).
+Ciphers aes128-cbc,aes192-cbc,aes256-cbc,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com
+MACs hmac-sha2-256,hmac-sha2-512,hmac-sha1
+KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha256
+PubkeyAcceptedKeyTypes +ssh-rsa
+EOF
+  chmod 0644 "${target}" 2>/dev/null || true
+  # Valida ANTES de reiniciar: se o sshd rejeitar, volta o backup e NAO reinicia.
+  if command -v sshd >/dev/null 2>&1 && ! sshd -t 2>/dev/null; then
+    print_message "WARN" "sshd -t rejeitou ${target}; restaurando backup e mantendo SSH atual."
+    if [[ -n "${bak}" && -f "${bak}" ]]; then cp -a "${bak}" "${target}"; else rm -f "${target}"; fi
+    sshd -t 2>/dev/null || true
+    return 0
+  fi
+  print_message "SUCCESS" "Compat SSH instalada em ${target} (PubkeyAcceptedKeyTypes +ssh-rsa)."
+  if systemctl cat ssh >/dev/null 2>&1; then
+    systemctl restart ssh 2>/dev/null || print_message "WARN" "Nao reiniciou o ssh.service; rode: systemctl restart ssh"
+  elif systemctl cat sshd >/dev/null 2>&1; then
+    systemctl restart sshd 2>/dev/null || print_message "WARN" "Nao reiniciou o sshd.service; rode: systemctl restart sshd"
+  fi
+}
+
 install_pam_service() {
   print_message "INFO" "Configurando serviço PAM em ${PAM_SERVICE_FILE}..."
   cat > "${PAM_SERVICE_FILE}" <<'EOF'
@@ -314,6 +354,7 @@ main() {
   configure_sysctl
   setup_config
   install_pam_service
+  install_ssh_compat
   install_binary
 
   echo ""
