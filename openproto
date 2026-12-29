@@ -4,7 +4,7 @@
 #  Funções equivalentes às do menu do DTProto, SEM token/licença:
 #    1 Serviço | 2 Portas | 3 Autenticação | 4 Usuários
 #    5 Logs | 6 Atualizar/reiniciar | 7 Desinstalar | 8 Stats
-#    8 SlowDNS HC (flux-dnstt) | 0 Sair
+#    8 SlowDNS HC (slowdns-server) | 0 Sair
 # ============================================================
 set -uo pipefail
 
@@ -16,7 +16,7 @@ STATS_FILE="${CONFIG_DIR}/stats.json"
 DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
 BINARY_PATH="/usr/local/bin/openproto-server"
 DNS_SERVICE="openproto-dns.service"
-DNS_BINARY="/usr/local/bin/flux-dnstt"
+DNS_BINARY="/usr/local/bin/slowdns-server"
 DNS_KEY_FILE="${CONFIG_DIR}/dns.key"
 DNS_PUB_FILE="${CONFIG_DIR}/dns.pub"
 VERSION_FILE="${CONFIG_DIR}/VERSION"
@@ -117,7 +117,7 @@ print_slowdns_guide() {
     local active_rule; active_rule=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -F -- "openproto-slowdns" || true)
     if [[ -n "${active_rule}" ]]; then echo "  iptables:    ${active_rule}"; else echo "  iptables:    Inativo"; fi
   else echo "  iptables:    Não disponível"; fi
-  echo "  Motor:       SlowDNS HC (flux-dnstt)"
+  echo "  Motor:       SlowDNS HC (slowdns-server)"
   echo "  Public Key:  ${pubkey:-Não gerada}"
   echo ""
   print_message "INFO" "Registros DNS (Cloudflare: Proxy DESLIGADO / nuvem cinza):"
@@ -259,7 +259,7 @@ ensure_dns_keypair() { # $1 = force_regen (true/false)
   mkdir -p "${CONFIG_DIR}"
   if [[ "${force_regen}" == "true" || ! -f "${DNS_KEY_FILE}" ]]; then
     if [[ -x "${DNS_BINARY}" ]]; then
-      "${DNS_BINARY}" -gen-key -privkey-file "${DNS_KEY_FILE}" -pubkey-file "${DNS_PUB_FILE}" >/dev/null 2>&1 \
+      "${DNS_BINARY}" -dns-gen-key -dns-privkey-file "${DNS_KEY_FILE}" -dns-pubkey-file "${DNS_PUB_FILE}" >/dev/null 2>&1 \
         || "${BINARY_PATH}" --dns-gen-key --dns-privkey-file "${DNS_KEY_FILE}" --dns-pubkey-file "${DNS_PUB_FILE}" >/dev/null \
         || { print_message "ERROR" "Não foi possível gerar o par de chaves SlowDNS."; return 1; }
     else
@@ -435,7 +435,7 @@ uninstall_server() {
   rm -f "/etc/systemd/system/${SERVICE_NAME}" "/etc/systemd/system/${DNS_SERVICE}"
   rm -f /etc/pam.d/openproto-server
   systemctl daemon-reload 2>/dev/null || true
-  rm -f /usr/local/bin/openproto-server /usr/local/bin/openproto /usr/local/bin/flux-dnstt
+  rm -f /usr/local/bin/openproto-server /usr/local/bin/openproto /usr/local/bin/slowdns-server /usr/local/bin/flux-dnstt
   rm -rf "${CONFIG_DIR}"
   print_message "SUCCESS" "OpenProto desinstalado com sucesso!"
   exit 0
@@ -538,10 +538,10 @@ configure_slowdns_flow() {
   draw_header "CONFIGURAR / ATIVAR SLOWDNS"
   local cur_domain cur_ns cur_port cur_mtu cur_ssh_port cur_ssh_only cur_redirect
   cur_domain=$(get_config_value '.dns.domain'); cur_ns=$(get_config_value '.dns.ns')
-  cur_port=$(get_dns_listen_port 5300); cur_mtu=$(get_config_value '.dns.mtu'); cur_mtu="${cur_mtu:-1232}"
+  cur_port=$(get_dns_listen_port 5300); cur_mtu=$(get_config_value '.dns.mtu'); cur_mtu="${cur_mtu:-4096}"
   cur_ssh_port=$(get_config_value '.dns.ssh_port'); cur_ssh_port="${cur_ssh_port:-22}"
   cur_ssh_only=$(get_dns_ssh_only); cur_redirect=$(get_dns_redirect_enabled)
-  # Motor HC (flux-dnstt): autenticação pela Public Key X25519, sem senha.
+  # Motor HC (slowdns-server): autenticação pela Public Key X25519, sem senha.
   local pw; pw=$(get_config_value '.dns.password'); pw="${pw:-openproto}"
   local domain ns port redirect mtu ssh_port ssh_only
   while true; do
@@ -567,7 +567,6 @@ configure_slowdns_flow() {
     valid_positive_integer "${mtu}" && { mtu=$((10#${mtu})); break; }
     print_message "ERROR" "MTU inválido. Digite um número inteiro positivo."
   done
-  (( mtu > 1232 )) && mtu=1232
   while true; do
     ssh_port=$(trim_input "$(read_input "Porta SSH local" "${cur_ssh_port}")")
     valid_port "${ssh_port}" && { ssh_port=$((10#${ssh_port})); break; }
