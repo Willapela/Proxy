@@ -231,7 +231,8 @@ get_ports_summary() {
   echo "${out:-Nenhuma}"
 }
 get_auth_description() {
-  if [[ "$(get_config_value '.server.auth.system')" == "true" ]]; then echo "PAM / Sistema";
+  if [[ "$(get_config_value '.server.auth.system')" == "true" ]]; then
+    if [[ "$(get_config_value '.server.auth.ssh_delegate')" == "true" ]]; then echo "PAM / Sistema (+SSH delegate)"; else echo "PAM / Sistema"; fi
   elif [[ -n "$(get_config_value '.server.auth.file')" ]]; then echo "Arquivo JSON";
   elif [[ -n "$(get_config_value '.server.auth.url')" ]]; then echo "URL externa";
   else echo "Desativada"; fi
@@ -453,7 +454,7 @@ menu_auth() {
     local choice; choice=$(trim_input "$(read_input "Escolha uma opção")")
     case "$choice" in
       1)
-        update_config '.server.auth = {"system": true}' && { write_pam_service; restart_service || true;
+        update_config '.server.auth = {"system": true, "ssh_delegate": true}' && { write_pam_service; restart_service || true;
           print_message "SUCCESS" "Autenticação PAM configurada!"; }
         ;;
       2)
